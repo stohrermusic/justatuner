@@ -1,5 +1,7 @@
 ## JustATuner v1.2.0
 
+This is a hobby project, and I'm not being extremely rigorous about it.
+
 - Chord progressions. The drone can move through a progression on its own while you play over it: in bars at a tempo, in seconds, or one chord each time you press a key. Pick a preset or type your own, like `C | F | G7:2 | Am`. **Drone > Progression…**
 - Eleven chords instead of four, all as just ratios, and chord changes no longer click. **Drone > Voicing**
 - Speakers or headphones. With **Speakers**, the app listens to the room for a few seconds when the drone starts, then takes the drone out of what the mic hears, so it reads you and not itself. Stay quiet while it listens. **Exerciser Options > Monitoring**

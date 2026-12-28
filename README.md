@@ -1,5 +1,7 @@
 # JustATuner
 
+**This is a hobby project, and I'm not being extremely rigorous about it.**
+
 A free cross-platform desktop tuner for musicians by [Matt Stohrer](https://www.StohrerMusic.com). Two tools in one window: a 12-wheel chromatic stroboscopic tuner for everyday tuning and intonation work, and a just-intonation drone with live interval analysis and a vintage Lissajous CRT for ear training against true ratios.
 
 > **Heads-up for first install**: Windows shows a SmartScreen warning, macOS blocks the app as "unidentified developer," and Linux may need one extra package. None of it is broken — see **[Installation](#installation)** at the bottom for the one-time unblock step on your platform.
