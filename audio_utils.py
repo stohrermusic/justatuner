@@ -8,6 +8,7 @@ math/threading — no tkinter dependency; sounddevice is passed in.
 Requires: numpy, threading (stdlib)
 """
 
+import collections
 import logging
 import math
 import threading
@@ -69,6 +70,61 @@ class AudioRingBuffer:
             self.has_data = False
             self.write_count = 0
             self.last_read_count = 0
+
+
+class GatedInputDetector:
+    """Says when a microphone is being filtered by its own driver.
+
+    A laptop's built-in microphone often comes with noise suppression that
+    the app cannot see or switch off: it lets the start of a note through,
+    takes a steady tone for background noise, and removes it, so a held
+    note fades from the tuner and the visualizer after a second or two
+    (Matt, 2026-11-28, on an Intel Smart Sound microphone array). What can
+    be seen from here is the floor it leaves between sounds: digital
+    near-silence. Measured on that microphone, in 93 ms blocks: 121 of the
+    170 blocks without a sound peaked at 4 steps of 16-bit audio or less
+    (median 3, lowest 1), with 46-73 % of all samples exactly zero. A
+    microphone in a room does not do that: its own noise and the room's sit
+    well above it.
+
+    So: fed each input block's peak, it reports True once sound has been
+    heard (SOUND_PEAK, the level the visualizers need) and the input has
+    also spent MIN_QUIET_S at or under QUIET_PEAK, both inside the last
+    WINDOW_S of audio. Time is counted in audio, not on a clock, so tests
+    run it as fast as they like. A very quiet recording chain (floor under
+    -76 dBFS peak) would be reported too; none has been measured.
+
+    push() is called from the audio callback, gated() from the UI thread.
+    """
+
+    QUIET_PEAK = 0.00015      # between 4 and 5 steps of 16-bit audio, -76 dBFS
+    SOUND_PEAK = 0.001        # -60 dBFS: what every visualizer mode needs to draw
+    WINDOW_S = 30.0
+    MIN_QUIET_S = 2.0
+    MIN_SOUND_S = 0.2
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """A new stream: nothing is known about it."""
+        self._blocks = collections.deque()    # (seconds, kind) with kind 0 quiet, 1 between, 2 sound
+        self._seconds = [0.0, 0.0, 0.0]
+        self._total = 0.0
+
+    def push(self, peak, seconds):
+        """One input block: its largest absolute sample and its length."""
+        kind = 0 if peak <= self.QUIET_PEAK else (2 if peak >= self.SOUND_PEAK else 1)
+        self._blocks.append((seconds, kind))
+        self._seconds[kind] += seconds
+        self._total += seconds
+        while self._blocks and self._total - self._blocks[0][0] >= self.WINDOW_S:
+            old_seconds, old_kind = self._blocks.popleft()
+            self._seconds[old_kind] = max(0.0, self._seconds[old_kind] - old_seconds)
+            self._total -= old_seconds
+
+    def gated(self):
+        return self._seconds[2] >= self.MIN_SOUND_S and self._seconds[0] >= self.MIN_QUIET_S
 
 
 def synthetic_tone(pos, n, freq_hz, sample_rate, harmonics_db=(0.0, -6.0), amplitude=0.3):

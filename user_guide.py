@@ -169,6 +169,20 @@ SECTIONS = [
         "it opens; on the drone tab choose Input > Refresh Devices (the "
         "drone pauses for a moment while it looks).",
         "",
+        "The MIC lamp: green is good. Amber with \"no signal\" means the "
+        "microphone is delivering pure silence (muted, or permission "
+        "denied). Amber with \"filtered input\" means the microphone "
+        "is being cleaned up by its own driver: noise suppression, "
+        "common on a laptop's built-in mic, takes a held note for "
+        "background noise and removes it after a second or two, so the "
+        "strobe and the visualizer fade while you are still playing. "
+        "The app cannot switch that off. Turn off audio enhancements "
+        "for that microphone in your system's sound settings (Windows: "
+        "Settings > System > Sound > the microphone > Audio "
+        "enhancements > Off), or use a different microphone. Amber "
+        "with \"low quality input\" is a Bluetooth headset's "
+        "telephone-grade link.",
+        "",
         "Output device: the drone plays through your system's default "
         "output unless you pick another in Exerciser Options > Output > "
         "Output Device. The line under the DRONE status says which one "

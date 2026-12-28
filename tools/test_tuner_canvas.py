@@ -434,6 +434,24 @@ def main():
     check("MIC lamp green (no 'no signal' from the synthetic source)",
           lambda: view._tuner_mic_state == ("green", ""))
 
+    # A microphone its own driver is filtering (noise suppression): a held
+    # note fades from the strobe after a second or two. The detection is the
+    # engine's (test_audio_utils); here, what the tab shows for it.
+    eng = view._tuner_engine
+    had_filtered = hasattr(eng, "input_filtered")
+    eng.input_filtered = lambda: True
+    _run_frames(app, view, seconds=0.3, min_frames=0)
+    check("a microphone that is being filtered: MIC lamp amber, 'filtered input'",
+          lambda: view._tuner_mic_state == ("amber", "filtered input"))
+    eng.silent_seconds = lambda: 10.0
+    _run_frames(app, view, seconds=0.3, min_frames=0)
+    check("... but exact silence still reads 'no signal'", lambda: view._tuner_mic_state == ("amber", "no signal"))
+    del eng.silent_seconds
+    del eng.input_filtered
+    _run_frames(app, view, seconds=0.3, min_frames=0)
+    check("... and the lamp is green again when neither holds",
+          lambda: view._tuner_mic_state == ("green", "") and had_filtered)
+
     def a_wheel_brightest_far_wheels_dark():
         # A pure tone also lights the two neighbouring wheels dimly (FFT
         # leakage at 10.8 Hz bins); that is how the app looks. The contract

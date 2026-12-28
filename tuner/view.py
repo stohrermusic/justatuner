@@ -1728,6 +1728,10 @@ class TunerView:
             state, text = "dark", ""
         elif eng.silent_seconds() > SILENT_WARN_S:
             state, text = "amber", _("no signal")
+        elif eng.input_filtered():
+            # The mic's own driver is removing sound (noise suppression):
+            # a held note fades after a second or two. See the user guide.
+            state, text = "amber", _("filtered input")
         elif eng.sample_rate < LOW_QUALITY_INPUT_HZ:
             state, text = "amber", _("low quality input")
         else:

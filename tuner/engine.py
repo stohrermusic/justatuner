@@ -24,8 +24,8 @@ try:
 except ImportError:
     np = None
 from audio_utils import (  # noqa: E402 — shared with exerciser/engine.py
-    AudioRingBuffer, hann_peak_freq, import_sounddevice, open_input_stream,
-    open_output_stream, synthetic_tone)
+    AudioRingBuffer, GatedInputDetector, hann_peak_freq, import_sounddevice,
+    open_input_stream, open_output_stream, synthetic_tone)
 
 # None when the package or the PortAudio library is missing, and when the
 # sound system will not start (a PortAudioError at import, which used to end
@@ -166,6 +166,9 @@ class TunerEngine:
         # delivering) is what a denied macOS mic permission or a muted
         # input looks like; a quiet room still has a noise floor.
         self._last_nonzero_time = 0.0
+        # Whether the microphone's own driver is filtering it (noise
+        # suppression): see GatedInputDetector. Fed by the audio callback.
+        self._gate = GatedInputDetector()
         # Per-ring smoothed magnitudes — temporal decay like physical disc inertia
         self._smoothed_ring_mags = [[0.0] * NUM_RINGS for _ in range(12)]
         # Seconds each ring has had a real peak of its own without a break
@@ -278,6 +281,7 @@ class TunerEngine:
         )
         self._sample_rate = rate
         self._last_nonzero_time = time.perf_counter()
+        self._gate.reset()
         # 200 ms of audio, but never less than one FFT frame — at 16 kHz
         # (Bluetooth HFP) 200 ms is only 3200 samples.
         size = max(int(rate * BUFFER_SECONDS), FFT_SIZE)
@@ -289,6 +293,13 @@ class TunerEngine:
     def sample_rate(self):
         """Sample rate of the currently open stream (Hz)."""
         return self._sample_rate
+
+    def input_filtered(self):
+        """True when the microphone drops to digital near-silence between
+        sounds, which is what a driver's noise suppression leaves and a
+        room never does (GatedInputDetector). A held note fades on such
+        a microphone; the MIC lamp says so."""
+        return self._running and self._stream is not None and self._gate.gated()
 
     def silent_seconds(self):
         """Seconds since the stream last delivered a non-zero sample
@@ -320,6 +331,7 @@ class TunerEngine:
             self._ring_buffer.write(indata[:, 0])
             if indata.any():
                 self._last_nonzero_time = time.perf_counter()
+            self._gate.push(float(np.abs(indata).max()), frames / float(self._sample_rate))
 
     def analyze(self):
         """Analyze current audio buffer. Returns TunerResult.

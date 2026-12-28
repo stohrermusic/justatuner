@@ -9,8 +9,8 @@ import time
 import wave
 import numpy as np
 
-from audio_utils import (import_sounddevice, open_input_stream, open_output_stream,
-                         sounddevice_error, synthetic_tone)
+from audio_utils import (GatedInputDetector, import_sounddevice, open_input_stream,
+                         open_output_stream, sounddevice_error, synthetic_tone)
 from exerciser.pitch import yin_detect, moving_median_filter
 
 # None when there is no audio on this machine, for any reason (the package,
@@ -229,6 +229,9 @@ class AudioEngine:
         # Streams
         self._input_stream = None
         self._output_stream = None
+        # Whether the microphone's own driver is filtering it (noise
+        # suppression). Fed with every input block.
+        self._gate = GatedInputDetector()
         # Where the drone plays: a PortAudio index, or None for whatever the
         # system's default output is when the stream opens.
         self._output_device = None
@@ -265,6 +268,7 @@ class AudioEngine:
     def _start_input_stream(self):
         """Start (or restart) the input stream."""
         self._room = {}               # new stream, new clock offset: the room is unknown again
+        self._gate.reset()
         if self.synthetic_hz:
             self._input_stream = None
             self.input_error = None
@@ -407,6 +411,12 @@ class AudioEngine:
         self._start_output_stream()
         if self._output_stream is not None:
             self._output_reopened()
+
+    def input_filtered(self):
+        """True when the microphone drops to digital near-silence between
+        sounds: its driver's noise suppression at work (GatedInputDetector).
+        A held note fades on such a microphone; the MIC lamp says so."""
+        return self._input_stream is not None and self._gate.gated()
 
     def silent_seconds(self):
         """Seconds since the mic last delivered a non-zero sample (0.0 when
@@ -758,6 +768,7 @@ class AudioEngine:
         self._last_input_time = time.monotonic()
         if data.any():
             self._last_nonzero_time = self._last_input_time
+        self._gate.push(float(np.abs(data).max()) if len(data) else 0.0, len(data) / float(self.in_sr))
         with self.buffer_lock:
             n = len(data)
             end = self._ring_pos + n

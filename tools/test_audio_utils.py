@@ -351,6 +351,128 @@ test(f"after stop() it is 0.0 (got {eng.silent_seconds()})", eng.silent_seconds(
 
 
 # ============================================
+# 2026-11-28, Matt on the laptop's built-in microphone: "seems like the
+# visualizer only responds for a second or two of a held note". That
+# microphone's driver removes steady sound (noise suppression) and leaves
+# digital near-silence between sounds: measured in 93 ms blocks, 121 of the 170
+# blocks without a sound peaked at 4 steps of 16-bit audio or less, 49 a little
+# over (the gate closing), and 45 of the 215 had sound in them. A room never
+# reads that low. The app cannot undo it; the MIC lamp says "filtered input".
+print("\n--- 8b. a microphone its own driver is filtering ---")
+import audio_utils as au_mod  # noqa: E402
+
+LSB = 1.0 / 32768.0
+BLK = 4096 / 44100.0
+Det = getattr(au_mod, "GatedInputDetector", None)
+test("audio_utils has a GatedInputDetector", Det is not None)
+if Det is not None:
+    floor = [1, 2, 3, 3, 4, 4, 3, 2]                      # the measured floor, in 16-bit steps
+
+    def feed(det, peaks):
+        for p in peaks:
+            det.push(p, BLK)
+
+    det = Det()
+    feed(det, [floor[i % 8] * LSB for i in range(110)])   # 10 s of that floor, nothing heard yet
+    test("a floor of digital near-silence alone is not reported: no sound has been heard", det.gated() is False)
+
+    det = Det()
+    feed(det, [0.005] * 6 + [6 * LSB, 6 * LSB, 11 * LSB, 5 * LSB])   # half a second of sound, the gate closing
+    flipped_at = None
+    for i in range(60):
+        det.push(floor[i % 8] * LSB, BLK)
+        if det.gated() and flipped_at is None:
+            flipped_at = (i + 1) * BLK
+    test(f"sound, then near-silence: reported once 2 s of it have passed (at {flipped_at and round(flipped_at, 2)} s)",
+         flipped_at is not None and 2.0 <= flipped_at <= 2.2)
+
+    det = Det()
+    feed(det, ([0.004, 0.003] + [7 * LSB, 9 * LSB] + [floor[i] * LSB for i in range(5)]) * 24)
+    test("the measured mix (sounds, the gate closing, the floor; 20 s) is reported", det.gated() is True)
+
+    det = Det()
+    feed(det, [0.05] * 6 + [0.0004, 0.0008, 0.0006, 0.0005] * 54)    # a room at about -66 dBFS between sounds
+    test("a real room between sounds (peaks 0.0004-0.0008) is never reported", det.gated() is False)
+
+    det = Det()
+    feed(det, [0.05] * 6 + [0.002, 0.004, 0.003] * 72)
+    test("a noisy room (every block over the sound level) is never reported", det.gated() is False)
+
+    det = Det()
+    feed(det, [0.005] * 6 + [0.0] * 30)
+    test("exact zeros after a sound count as that floor too", det.gated() is True)
+    feed(det, [0.05] * int(31.0 / BLK))
+    test("31 s of continuous sound later it is no longer reported (the window is 30 s)", det.gated() is False)
+    feed(det, [2 * LSB] * 30)
+    test("... and it is reported again when the floor comes back", det.gated() is True)
+    det.reset()
+    test("reset() forgets it (a new stream)", det.gated() is False)
+
+rng = np.random.default_rng(7)
+
+
+def tone_block(n):
+    return 0.3 * np.sin(2 * np.pi * 440.0 * np.arange(n) / 44100.0)
+
+
+def gated_block(n):
+    """What the measured microphone delivers between sounds: -1, 0 or +1 step."""
+    return rng.integers(-1, 2, n) * LSB
+
+
+def room_block(n):
+    """A real microphone in a quiet room: noise at about -74 dBFS rms."""
+    return rng.normal(0.0, 0.0002, n)
+
+
+def tuner_filtered(between, seconds=3.0):
+    fake_sd = FakeSD()
+    te.sd = fake_sd
+    eng_ = te.TunerEngine()
+    eng_.start()
+    st = fake_sd.constructed[-1]
+    for _ in range(22):                                   # half a second of a note
+        push(st, tone_block(1024))
+    for _ in range(int(seconds * 44100 / 1024)):
+        push(st, between(1024))
+    got = getattr(eng_, "input_filtered", lambda: None)()
+    eng_.stop()
+    return got, getattr(eng_, "input_filtered", lambda: None)()
+
+
+got, after_stop = tuner_filtered(gated_block)
+test(f"tuner engine: a note, then 3 s of the gated floor: input_filtered() is True (got {got})", got is True)
+test(f"tuner engine: not after stop() (got {after_stop})", after_stop is False)
+got, _ = tuner_filtered(room_block)
+test(f"tuner engine: a note, then 3 s of a quiet room's noise: False (got {got})", got is False)
+got, _ = tuner_filtered(gated_block, seconds=1.0)
+test(f"tuner engine: only 1 s of the floor so far: False (got {got})", got is False)
+
+import exerciser.engine as ex_mod  # noqa: E402
+
+
+def drone_filtered(between):
+    e_ = ex_mod.AudioEngine()
+    e_._start_input_stream = lambda: None
+    e_._start_output_stream = lambda: None
+    e_._input_stream = object()                           # "open": the callback is what is under test
+    for _ in range(6):
+        e_._push_input(tone_block(4096))
+    for _ in range(33):                                   # 3 s
+        e_._push_input(between(4096))
+    got_ = getattr(e_, "input_filtered", lambda: None)()
+    e_._input_stream = None
+    return got_, getattr(e_, "input_filtered", lambda: None)()
+
+
+got, closed = drone_filtered(gated_block)
+test(f"drone engine: a note, then 3 s of the gated floor: input_filtered() is True (got {got})", got is True)
+test(f"drone engine: not with the microphone closed (got {closed})", closed is False)
+got, _ = drone_filtered(room_block)
+test(f"drone engine: a note, then 3 s of a quiet room's noise: False (got {got})", got is False)
+
+
+# ============================================
 # sounddevice starts PortAudio when it is imported. On a machine whose sound
 # system will not start, that import raises sounddevice.PortAudioError, which
 # is neither an ImportError nor an OSError; it went through every module that

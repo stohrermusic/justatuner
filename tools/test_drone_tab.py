@@ -139,6 +139,24 @@ def main():
           lambda: ex.et_label.cget("text") == "JI M3 is -13.7¢ from ET")
     check("MIC lamp green on the synthetic source", lambda: ex._mic_state == ("green", ""))
 
+    # A microphone its own driver is filtering (noise suppression): a held
+    # note fades from the visualizer after a second or two (Matt, 2026-11-28,
+    # on a laptop's built-in microphone). The detection is the engine's
+    # (test_audio_utils); here, what the tab shows for it.
+    had_filtered = hasattr(ex.engine, "input_filtered")
+    ex.engine.input_filtered = lambda: True
+    _run(app, 0.3)
+    check("a microphone that is being filtered: MIC lamp amber, 'filtered input'",
+          lambda: ex._mic_state == ("amber", "filtered input"))
+    ex.engine.silent_seconds = lambda: 10.0
+    _run(app, 0.3)
+    check("... but exact silence still reads 'no signal'", lambda: ex._mic_state == ("amber", "no signal"))
+    del ex.engine.silent_seconds
+    del ex.engine.input_filtered
+    _run(app, 0.3)
+    check("... and the lamp is green again when neither holds",
+          lambda: ex._mic_state == ("green", "") and had_filtered)
+
     # Transposition: a Bb instrument reads concert E as written F#.
     ex.transposition = "Bb"
     _run(app, 0.3)
@@ -160,9 +178,16 @@ def main():
         # back, each mode keeps drawing, inside the scope's new square.
         def survives_a_resize(b=before):
             seen = []
-            for geom in ("%dx%d+0+0" % app.root.minsize(), "1000x720+0+0"):
-                app.root.geometry(geom)
-                _run(app, 0.5)
+            for w, h in (app.root.minsize(), (1000, 720)):
+                # Wait for the window to BE that size, not for a fixed time: with
+                # the PC busy the Garden mode had not been resized inside half a
+                # second, 1 run in 4 (2026-11-28: sizes [266, 266]).
+                app.root.geometry("%dx%d+0+0" % (w, h))
+                for _ in range(40):
+                    _run(app, 0.1)
+                    if abs(app.root.winfo_width() - w) <= 2 and abs(app.root.winfo_height() - h) <= 2:
+                        break
+                _run(app, 0.4)
                 s = ex.scope
                 box = s.bbox("all")
                 assert box is not None and box[0] >= -3 and box[1] >= -3 \

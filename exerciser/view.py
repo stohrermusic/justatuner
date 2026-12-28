@@ -826,6 +826,10 @@ class ExerciserView:
             state, text, fg = "dark", (f"No input: {err}" if err else ""), "#FF6060"
         elif eng.silent_seconds() > SILENT_WARN_S:
             state, text, fg = "amber", "no signal", COLOR_AMBER
+        elif eng.input_filtered():
+            # The mic's own driver is removing sound (noise suppression):
+            # a held note fades after a second or two. See the user guide.
+            state, text, fg = "amber", "filtered input", COLOR_AMBER
         elif eng.in_sr < LOW_QUALITY_INPUT_HZ:
             state, text, fg = "amber", "low quality input", COLOR_AMBER
         else:
