@@ -32,6 +32,7 @@ from exerciser.progression import PRESETS, Progression, ProgressionPlayer
 from exerciser.progression_ui import ProgressionDialog
 from exerciser.widgets import RoundScope
 from status_lamp import StatusLamp
+from ui_dialogs import LabelButton, color_button
 from config import (get_config_dir, get_input_devices, resolve_input_device,
                     remember_input_device, get_output_devices,
                     resolve_output_device, remember_output_device)
@@ -585,14 +586,14 @@ class ExerciserView:
         ).pack(side="top", pady=(2, 0))
         positions = tk.Frame(switch_frame, bg=COLOR_GROOVE)
         positions.pack(side="top", pady=(1, 2), padx=2)
-        self.drone_off_btn = tk.Button(
+        self.drone_off_btn = color_button(
             positions, text="OFF", width=4,
             font=("Helvetica", 9, "bold"),
             relief="flat", bd=0, cursor="hand2",
             command=lambda: self._set_drone(False),
         )
         self.drone_off_btn.pack(side="left", padx=(0, 1))
-        self.drone_on_btn = tk.Button(
+        self.drone_on_btn = color_button(
             positions, text="ON", width=4,
             font=("Helvetica", 9, "bold"),
             relief="flat", bd=0, cursor="hand2",
@@ -623,7 +624,7 @@ class ExerciserView:
 
         self._octave_btns = []
         for o in range(2, 6):
-            btn = tk.Button(
+            btn = color_button(
                 row, text=str(o), width=2,
                 font=("Helvetica", 9, "bold"),
                 relief="flat", bd=0, cursor="hand2",
@@ -705,7 +706,7 @@ class ExerciserView:
 
         self.note_buttons = []
         for i, name in enumerate(NOTE_NAMES):
-            btn = tk.Button(
+            btn = color_button(
                 row1, text=name, width=3, font=("Helvetica", 9, "bold"),
                 relief="flat", bd=0, cursor="hand2",
                 command=lambda idx=i: self._select_root(idx),
@@ -713,7 +714,7 @@ class ExerciserView:
             btn.pack(side="left", padx=1)
             self.note_buttons.append(btn)
 
-        random_btn = tk.Button(
+        random_btn = color_button(
             row1, text="⚄", font=("Helvetica", 12),
             relief="flat", bd=0, cursor="hand2",
             bg=COLOR_GOLD, fg=COLOR_CHASSIS, width=2,
@@ -1065,12 +1066,12 @@ class ExerciserView:
         row.pack(side="bottom", pady=(0, 4))      # fixed rows first; see _build_ui
         tk.Label(row, text="PROG", font=("Helvetica", 7, "bold"),
                  fg=COLOR_CREAM_DIM, bg=COLOR_CHASSIS).pack(side="left", padx=(8, 4))
-        self.prog_btn = tk.Button(
+        self.prog_btn = color_button(
             row, text="▶ Start", width=8, font=("Helvetica", 9, "bold"),
             bg=COLOR_BEZEL, fg=COLOR_CREAM, relief="flat", bd=0, cursor="hand2",
             activebackground=COLOR_GOLD, command=self._prog_toggle)
         self.prog_btn.pack(side="left")
-        self.prog_next_btn = tk.Button(
+        self.prog_next_btn = color_button(
             row, text="⏭ Next", width=7, font=("Helvetica", 9, "bold"),
             bg=COLOR_BEZEL, fg=COLOR_CREAM, relief="flat", bd=0, cursor="hand2",
             activebackground=COLOR_GOLD, command=self._prog_next)
@@ -1192,7 +1193,8 @@ class ExerciserView:
         except Exception:
             return
         key = (event.keysym or "").lower()
-        if key == "space" and cls in ("Button", "Checkbutton", "Radiobutton", "TButton"):
+        if key == "space" and (cls in ("Button", "Checkbutton", "Radiobutton", "TButton")
+                               or isinstance(event.widget, LabelButton)):
             return
         if key == self.advance_key.lower():
             self._prog_next()
@@ -2842,7 +2844,7 @@ class RecordSampleDialog(tk.Toplevel):
         btns = tk.Frame(body, bg=COLOR_CHASSIS)
         btns.pack(pady=(4, 0))
 
-        self.stop_btn = tk.Button(
+        self.stop_btn = color_button(
             btns, text="Stop & Use", width=12,
             font=("Helvetica", 10, "bold"),
             bg="#2e5c30", fg=COLOR_GREEN,
@@ -2853,7 +2855,7 @@ class RecordSampleDialog(tk.Toplevel):
         )
         self.stop_btn.pack(side="left", padx=4)
 
-        cancel_btn = tk.Button(
+        cancel_btn = color_button(
             btns, text="Cancel", width=12,
             font=("Helvetica", 10),
             bg=COLOR_BEZEL, fg=COLOR_CREAM,

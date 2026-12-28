@@ -525,6 +525,71 @@ def main():
     app.tuner.stop()
     app.root.destroy()
 
+    # ---- the buttons a Mac gets (2026-12-28) ----
+    # Aqua ignores a tk.Button's bg: these were white with pale text there.
+    # The same buttons are built here on every platform.
+    import ui_dialogs
+    import user_guide
+    was, ui_dialogs.USE_LABEL_BUTTONS = getattr(ui_dialogs, "USE_LABEL_BUTTONS", None), True
+    app = JustATunerApp(autostart=False)
+    app.root.state("normal")
+    app.root.geometry("1000x720+0+0")
+    ex = app.exerciser
+    ex.engine.synthetic_hz = 220.0
+    app.notebook.select(app.exerciser_frame)
+    app._on_tab_changed()
+    _run(app, 0.5)
+    dlg = ev_mod.RecordSampleDialog(app.root, ex.engine)
+    user_guide.open_user_guide(app.root)
+    _run(app, 0.2)
+
+    def walk(w):
+        yield w
+        for c in w.winfo_children():
+            yield from walk(c)
+    plain = tk.Button(app.root).cget("bg")
+    lost = [w.cget("text") for w in walk(app.root) if w.winfo_class() == "Button" and w.cget("bg") != plain]
+    check(f"no button that sets its own colour is left to Aqua ({len(lost)}: {ascii(lost)})", lambda: not lost)
+
+    if hasattr(ui_dialogs, "LabelButton"):
+        def click(b, inside=True):
+            b.event_generate("<ButtonPress-1>", x=5, y=5)
+            pressed = b.cget("bg")
+            if not inside:
+                b.event_generate("<Leave>")
+            b.event_generate("<ButtonRelease-1>", x=5 if inside else -40, y=5)
+            return pressed
+        check("Stop & Use is disabled at first: a click does nothing",
+              lambda: dlg.stop_btn.cget("state") == "disabled" and click(dlg.stop_btn) and not dlg._stopped)
+        _run(app, 1.6)
+        check("... and is enabled after the hold-off, in its own colour",
+              lambda: dlg.stop_btn.cget("state") == "normal" and dlg.stop_btn.cget("fg") == ev_mod.COLOR_GREEN)
+        dlg._on_cancel()
+        click(ex.note_buttons[7])
+        check("a click on G selects it, and only it is gold",
+              lambda: ex.root_note == 7 and [b.cget("bg") == ev_mod.COLOR_GOLD for b in ex.note_buttons].index(True) == 7
+              and ex.note_buttons[0].cget("bg") == ev_mod.COLOR_BEZEL)
+        click(ex.note_buttons[2], inside=False)
+        check("pressed and let go outside: nothing is selected", lambda: ex.root_note == 7)
+        check("a pressed button shows it", lambda: click(ex.prog_next_btn) == ev_mod.COLOR_GOLD
+              and ex.prog_next_btn.cget("bg") == ev_mod.COLOR_BEZEL)
+        ex.monitoring.set("headphones")
+        ex._on_monitoring_changed()
+        ex._prog_use(Progression("manual", PRESETS[0].steps, mode="manual"))
+        app.root.focus_force()
+        ex.prog_btn.focus_force()
+        _run(app, 0.1)
+        ex.prog_btn.event_generate("<KeyPress-space>")
+        ex.prog_next_btn.focus_force()
+        _run(app, 0.1)
+        ex.prog_next_btn.event_generate("<KeyPress-space>")
+        check(f"the space bar works Start, and Next by one chord (index {ex._player and ex._player.index})",
+              lambda: ex._player is not None and ex._player.index == 1 and "Stop" in ex.prog_btn.cget("text"))
+    ex.stop()
+    app.root.destroy()
+    if was is not None:
+        ui_dialogs.USE_LABEL_BUTTONS = was
+
     print("=" * 60)
     print(f"{sum(results)}/{len(results)} passed")
     return 0 if all(results) else 1

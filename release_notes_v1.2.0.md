@@ -10,6 +10,7 @@
 - The strobe runs at the frame rate you set. On Windows, 60 was really about 32.
 - The discs look solid. Room noise no longer moves the inner rings.
 - Nothing gets cut off on a laptop screen.
+- The drone tab's buttons are readable on a Mac.
 - A microphone plugged in after the app started is found. **Tuner > Settings…** looks when it opens; on the drone tab, **Exerciser Options > Input > Refresh Devices**.
 - If the microphone goes away and comes back, the tuner starts again by itself.
 - A damaged settings file no longer stops the app from starting. It is kept, and the app says so.

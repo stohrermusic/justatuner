@@ -8,6 +8,8 @@ read it without leaving the app.
 import tkinter as tk
 from tkinter import ttk
 
+from ui_dialogs import color_button
+
 
 GUIDE_BG = "#1a1a1a"
 GUIDE_FG = "#ddd0b8"
@@ -266,7 +268,7 @@ def open_user_guide(root):
 
     btn_row = tk.Frame(top, bg=GUIDE_BG)
     btn_row.pack(fill="x", padx=12, pady=(0, 12))
-    tk.Button(
+    color_button(
         btn_row, text="Close", command=_on_close,
         bg="#333333", fg=GUIDE_FG, relief="flat", bd=0, padx=12,
     ).pack(side="right")
