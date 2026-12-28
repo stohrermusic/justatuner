@@ -14,17 +14,24 @@ import logging
 import math
 import time
 
+# numpy and sounddevice are imported separately: the analysis math needs
+# only numpy, and a machine with numpy but no working sounddevice (no
+# PortAudio library) must keep `np` usable. One combined try used to set
+# np = None whenever sounddevice was missing, which took every pure-math
+# path (analyze_buffer, the tests) down with it (2026-10-06, from SSC).
 try:
     import numpy as np
-    import sounddevice as sd
-    AUDIO_AVAILABLE = True
-except (ImportError, OSError):
-    AUDIO_AVAILABLE = False
+except ImportError:
     np = None
-    sd = None
+from audio_utils import (  # noqa: E402 — shared with exerciser/engine.py
+    AudioRingBuffer, GatedInputDetector, hann_peak_freq, import_sounddevice,
+    open_input_stream, open_output_stream, synthetic_tone)
 
-from audio_utils import (  # noqa: E402 — shared with toner_engine
-    AudioRingBuffer, open_input_stream, open_output_stream)
+# None when the package or the PortAudio library is missing, and when the
+# sound system will not start (a PortAudioError at import, which used to end
+# the app at launch); audio_utils.sounddevice_error() says which.
+sd = import_sounddevice()
+AUDIO_AVAILABLE = np is not None and sd is not None
 
 _log = logging.getLogger(__name__)
 
@@ -65,6 +72,29 @@ SENSITIVITY_RANGE_FACTOR = 0.06
 MIN_FREQUENCY_HZ = 25
 # Cents error clamp: maximum ±cents before clamping (1 semitone)
 CENTS_CLAMP = 100.0
+# A ring follows its OWN pitch only for a real peak of its own (2026-11-25).
+# Lit is not enough: the threshold is the whole spectrum's median, and a real
+# room's low end sits far above that (16x here), so the low rings were steered
+# by rumble and wandered both ways under a note that had no partial there.
+# Two tests, set from 106,650 lit ring-frames of this room's noise (at its own
+# level and ten times louder) under notes from A1 to A5, steady, with vibrato
+# and decaying; together they leave 0.46 % of the rings with no partial
+# tracking on their own (100 % before) and keep 94 % of a steady note's real
+# partials. A ring that fails either turns with its wheel, which is right
+# for a harmonic note anyway.
+#   - the peak is inside the ring's own note: within this many cents of it
+RING_OWN_MAX_CENTS = 50.0
+#   - it stands this far over the bins RING_OWN_PEAK_SPAN away, just outside
+#     a Hann main lobe (noise: 1.5 dB median; a real partial: 28 dB). 4.0 = 12 dB.
+RING_OWN_PEAK_RATIO = 4.0
+RING_OWN_PEAK_SPAN = 3
+#   - and it has passed both for this long without a break. A noise peak
+#     passes both by chance in about one frame in 200, for one frame; that
+#     was one twitch of up to 5 degrees every couple of seconds on some ring.
+#     0.1 s is one FFT window: by then the frame holds none of the samples
+#     the chance peak was made of. A real partial waits 0.1 s, turning with
+#     its wheel meanwhile.
+RING_OWN_HOLD_S = 0.1
 # Fraction of max magnitude below which a wheel is considered inactive
 ACTIVE_THRESHOLD = 0.05
 # Consecutive stale audio reads before triggering stream restart (~1s at 60fps)
@@ -84,13 +114,17 @@ NUM_RINGS = MAX_OCTAVE - MIN_OCTAVE + 1  # 7 rings = 7 octaves
 class TunerResult:
     """Result of one analysis frame."""
     __slots__ = ['magnitudes', 'phase_offsets', 'cents_errors', 'active',
-                 'ring_magnitudes', 'ring_phase_offsets']
+                 'ring_magnitudes', 'ring_phase_offsets', 'note_pc']
 
     def __init__(self):
         self.magnitudes = [0.0] * 12       # Energy per pitch class (0-1 normalized)
         self.phase_offsets = [0.0] * 12     # Accumulated rotation angle in degrees
         self.cents_errors = [0.0] * 12      # Current cents error from reference
         self.active = [False] * 12          # Whether wheel is "lit"
+        # The pitch class to name in the readout: the note nearest to the
+        # frequency the loudest wheel measured (-1 = no signal). Not simply
+        # the loudest wheel: see analyze_buffer.
+        self.note_pc = -1
         # Per-ring (per-octave) magnitudes for each pitch class.
         # ring_magnitudes[pc][ring_idx] = energy at that specific octave.
         # Drives per-ring brightness — the played octave's ring appears
@@ -121,16 +155,30 @@ class TunerEngine:
         self._running = False
         self._window = None
         self._last_device = None   # For auto-restart
+        self._fallback_logged = None
         self._stale_count = 0      # Consecutive stale reads
         self.last_error = None     # Set when stream restart fails
         self._sample_rate = SAMPLE_RATE  # Rate the open stream actually runs at
+        # Synthetic source: when set (Hz), start() opens no microphone and
+        # analyze() feeds this tone (plus a -6 dB 2nd harmonic) into the
+        # ring buffer itself. Lets the whole tab run on a machine with no
+        # input device — CI runners, --selftest, the --tour screenshots,
+        # the canvas and GPU tuner gates. Never set in normal use.
+        self.synthetic_hz = None
+        self._synth_pos = 0
         # perf_counter() of the last callback carrying any non-zero sample.
         # Digital silence for seconds on end (while the stream is happily
         # delivering) is what a denied macOS mic permission or a muted
         # input looks like; a quiet room still has a noise floor.
         self._last_nonzero_time = 0.0
+        # Whether the microphone's own driver is filtering it (noise
+        # suppression): see GatedInputDetector. Fed by the audio callback.
+        self._gate = GatedInputDetector()
         # Per-ring smoothed magnitudes — temporal decay like physical disc inertia
         self._smoothed_ring_mags = [[0.0] * NUM_RINGS for _ in range(12)]
+        # Seconds each ring has had a real peak of its own without a break
+        # (RING_OWN_HOLD_S of it before the ring leaves its wheel's phase)
+        self._ring_own_time = [[0.0] * NUM_RINGS for _ in range(12)]
         # Per-ring independent phase accumulators — each ring tracks its own
         # octave's frequency, showing real inharmonicity
         self._ring_phase_offsets = [[0.0] * NUM_RINGS for _ in range(12)]
@@ -177,7 +225,10 @@ class TunerEngine:
 
     def start(self, device=None):
         """Start audio capture. Returns (success, error_message)."""
-        if not AUDIO_AVAILABLE:
+        # The synthetic source opens no stream, so it needs numpy only: a
+        # machine whose sound system will not start (a CI runner with no
+        # sound server, 2026-11-25) still runs the tuner's own tests.
+        if np is None or (sd is None and not self.synthetic_hz):
             return False, "Audio libraries not available.\nInstall numpy and sounddevice:\n  pip install numpy sounddevice"
 
         if self._running:
@@ -190,6 +241,16 @@ class TunerEngine:
         self._stale_count = 0
         self.last_error = None
 
+        if self.synthetic_hz:
+            # Test/CI source: no device, the ring buffer is fed from analyze().
+            self._stream = None
+            self._sample_rate = SAMPLE_RATE
+            self._ring_buffer = AudioRingBuffer(
+                max(int(SAMPLE_RATE * BUFFER_SECONDS), FFT_SIZE))
+            self._synth_pos = 0
+            self._running = True
+            return True, None
+
         try:
             self._open_stream(device)
             self._running = True
@@ -200,8 +261,10 @@ class TunerEngine:
             # simply gone) shouldn't leave the tuner dead — fall back to
             # the system default and remember that for auto-restarts.
             if device is not None:
-                _log.warning("Input device %r failed (%s); trying system default",
-                             device, e)
+                if (device, str(e)) != self._fallback_logged:   # once, not at every retry
+                    _log.warning("Input device %r failed (%s); trying system default",
+                                 device, e)
+                    self._fallback_logged = (device, str(e))
                 try:
                     self._open_stream(None)
                     self._last_device = None
@@ -225,17 +288,32 @@ class TunerEngine:
         )
         self._sample_rate = rate
         self._last_nonzero_time = time.perf_counter()
+        self._gate.reset()
         # 200 ms of audio, but never less than one FFT frame — at 16 kHz
         # (Bluetooth HFP) 200 ms is only 3200 samples.
         size = max(int(rate * BUFFER_SECONDS), FFT_SIZE)
         self._ring_buffer = AudioRingBuffer(size)
+        try:
+            stream.start()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
         self._stream = stream
-        self._stream.start()
 
     @property
     def sample_rate(self):
         """Sample rate of the currently open stream (Hz)."""
         return self._sample_rate
+
+    def input_filtered(self):
+        """True when the microphone drops to digital near-silence between
+        sounds, which is what a driver's noise suppression leaves and a
+        room never does (GatedInputDetector). A held note fades on such
+        a microphone; the MIC lamp says so."""
+        return self._running and self._stream is not None and self._gate.gated()
 
     def silent_seconds(self):
         """Seconds since the stream last delivered a non-zero sample
@@ -267,6 +345,7 @@ class TunerEngine:
             self._ring_buffer.write(indata[:, 0])
             if indata.any():
                 self._last_nonzero_time = time.perf_counter()
+            self._gate.push(float(np.abs(indata).max()), frames / float(self._sample_rate))
 
     def analyze(self):
         """Analyze current audio buffer. Returns TunerResult.
@@ -276,7 +355,7 @@ class TunerEngine:
 
         For each pitch class:
         - Sums FFT magnitude across all octaves → magnitudes[pc]
-        - Finds dominant frequency via parabolic interpolation
+        - Finds dominant frequency via the Hann closed-form peak estimator
         - Computes cents error from reference → drives phase accumulation
         - Phase offset drives the stroboscopic rotation of that wheel
         """
@@ -285,6 +364,9 @@ class TunerEngine:
         buf = self._ring_buffer
         if not self._running or buf is None:
             return result
+
+        if self.synthetic_hz:
+            self._feed_synthetic()
 
         # Check stream health
         if buf.is_stale():
@@ -302,6 +384,14 @@ class TunerEngine:
 
         return self.analyze_buffer(audio)
 
+    def _feed_synthetic(self):
+        """Write the next chunk of the synthetic tone into the ring buffer,
+        phase-continuous across calls, the way the audio callback would."""
+        n = 1024
+        self._ring_buffer.write(synthetic_tone(
+            self._synth_pos, n, float(self.synthetic_hz), self._sample_rate))
+        self._synth_pos += n
+
     def _restart_stream(self):
         """Restart the audio stream (recover from dead callback)."""
         if self._stream is not None:
@@ -314,13 +404,22 @@ class TunerEngine:
         self._stream = None
         self._window = np.hanning(FFT_SIZE).astype(np.float32)
 
-        try:
-            self._open_stream(self._last_device)
+        # The device it was on, then the system default, as start() does. With
+        # neither, the tab shows last_error and tries again every few seconds.
+        failure = None
+        for device in ([self._last_device] if self._last_device is None else [self._last_device, None]):
+            try:
+                self._open_stream(device)
+            except Exception as e:
+                failure = e
+                _log.warning("Audio stream restart failed (device %r): %s",
+                             device if device is not None else "default", e)
+                continue
+            self._last_device = device
             self.last_error = None
-        except Exception as e:
-            _log.warning("Audio stream restart failed: %s", e)
-            self._running = False
-            self.last_error = f"Audio stream lost: {e}"
+            return
+        self._running = False
+        self.last_error = f"Audio stream lost: {failure}"
 
     def analyze_buffer(self, audio):
         """Analyze a raw audio buffer. Used by analyze() and tests.
@@ -361,11 +460,15 @@ class TunerEngine:
         threshold = noise_floor * sensitivity_scale
 
         max_mag = 0.0
+        loudest_freq = 0.0      # what the loudest wheel's strongest octave measured
 
         for pc in range(12):
             total_mag = 0.0
+            wheel_freq = 0.0
             best_mag = 0.0
             best_octave = -1
+            ring_real = [False] * NUM_RINGS     # a real peak of its own on this ring, this frame
+            ring_own = [False] * NUM_RINGS      # ...for long enough: it turned by its own partial
 
             for oct_idx, freq in enumerate(self._freq_table[pc]):
                 if freq < MIN_FREQUENCY_HZ or freq > sample_rate / 2:
@@ -388,32 +491,28 @@ class TunerEngine:
                         best_mag = mag
                         best_octave = oct_idx
 
-                    # Per-ring phase tracking — each ring independently
-                    # measures its own octave's frequency via parabolic
-                    # interpolation — each ring responds to its own
-                    # frequency component independently.
+                    # Per-ring phase tracking — a ring that has a real
+                    # partial of its own measures that partial's frequency
+                    # (Hann closed-form peak estimator) and turns by it, so
+                    # a partial that is not an exact multiple drifts on its
+                    # own ring. See RING_OWN_* for what counts as real.
                     if peak_bin > 0 and peak_bin < len(mags) - 1:
-                        alpha = float(mags[peak_bin - 1])
-                        beta = float(mags[peak_bin])
-                        gamma = float(mags[peak_bin + 1])
-                        denom = alpha - 2 * beta + gamma
-                        if abs(denom) > 1e-10 and beta > 0:
-                            p = 0.5 * (alpha - gamma) / denom
-                            ring_freq = (peak_bin + p) * bin_freq
-                        else:
-                            ring_freq = peak_bin * bin_freq
+                        ring_freq = hann_peak_freq(mags, peak_bin, bin_freq)
 
                         if ring_freq > 0 and freq > 0:
                             ring_cents = 1200.0 * math.log2(ring_freq / freq)
-                            ring_cents = max(-CENTS_CLAMP, min(CENTS_CLAMP, ring_cents))
-                            self._ring_phase_offsets[pc][oct_idx] += (
-                                ring_cents * self._drift_rates[pc] * dt
-                            )
-                            self._ring_phase_offsets[pc][oct_idx] %= 360.0
+                            if (abs(ring_cents) <= RING_OWN_MAX_CENTS
+                                    and self._ring_peak_stands_out(mags, ring_freq / bin_freq)):
+                                ring_real[oct_idx] = True
+                                self._ring_own_time[pc][oct_idx] += dt
+                                if self._ring_own_time[pc][oct_idx] >= RING_OWN_HOLD_S:
+                                    ring_own[oct_idx] = True
+                                    self._ring_phase_offsets[pc][oct_idx] += (
+                                        ring_cents * self._drift_rates[pc] * dt
+                                    )
+                                    self._ring_phase_offsets[pc][oct_idx] %= 360.0
 
             result.magnitudes[pc] = total_mag
-            if total_mag > max_mag:
-                max_mag = total_mag
 
             # Overall cents error and phase from strongest octave (for VU meter)
             if best_octave >= 0:
@@ -425,32 +524,32 @@ class TunerEngine:
                     po = int(np.argmax(local_mags)) - 1
                     pb = best_bin_idx + po
                     if 0 < pb < len(mags) - 1:
-                        a2 = float(mags[pb - 1])
-                        b2 = float(mags[pb])
-                        g2 = float(mags[pb + 1])
-                        d2 = a2 - 2 * b2 + g2
-                        if abs(d2) > 1e-10 and b2 > 0:
-                            p2 = 0.5 * (a2 - g2) / d2
-                            af = (pb + p2) * bin_freq
-                        else:
-                            af = pb * bin_freq
+                        af = hann_peak_freq(mags, pb, bin_freq)
                         if af > 0 and best_freq > 0:
+                            wheel_freq = af
                             cents = 1200.0 * math.log2(af / best_freq)
                             cents = max(-CENTS_CLAMP, min(CENTS_CLAMP, cents))
                             result.cents_errors[pc] = cents
                             self._phase_offsets[pc] += cents * self._drift_rates[pc] * dt
                             self._phase_offsets[pc] %= 360.0
 
+            if total_mag > max_mag:
+                max_mag = total_mag
+                loudest_freq = wheel_freq
+
             result.phase_offsets[pc] = self._phase_offsets[pc]
             for r in range(NUM_RINGS):
-                if result.ring_magnitudes[pc][r] > 0:
-                    # This ring has signal — use its independently tracked phase
+                if not ring_real[r]:
+                    self._ring_own_time[pc][r] = 0.0
+                if ring_own[r]:
+                    # This ring has a partial of its own — use its independently tracked phase
                     result.ring_phase_offsets[pc][r] = self._ring_phase_offsets[pc][r]
                 else:
-                    # No signal at this octave — inherit overall wheel phase
-                    # so the dim background spins coherently like a real disc.
-                    # Also sync the accumulator so phase is smooth when signal
-                    # first appears on this ring.
+                    # No partial of its own at this octave (dark, or lit only
+                    # by noise or a neighbour's skirt) — inherit the overall
+                    # wheel phase so the ring turns with the disc, like a
+                    # real one. Also sync the accumulator so phase is smooth
+                    # when a partial first appears on this ring.
                     self._ring_phase_offsets[pc][r] = self._phase_offsets[pc]
                     result.ring_phase_offsets[pc][r] = self._phase_offsets[pc]
 
@@ -461,6 +560,15 @@ class TunerEngine:
                 result.magnitudes[pc] /= max_mag
                 for r in range(NUM_RINGS):
                     result.ring_magnitudes[pc][r] /= max_mag
+            # The readout names the note nearest to what the loudest wheel
+            # measured. Low down, semitones are closer together than the FFT's
+            # bins (10.8 Hz), so neighbouring wheels read the same peak and
+            # tie; the first of them won, and an in-tune F2 was named
+            # "E3 +100c" (26 of the 52 notes A1-C6 for a pure tone, measured
+            # 2026-12-28). They all measure the same frequency, so that decides.
+            if loudest_freq > 0:
+                semitones = 12.0 * math.log2(loudest_freq / self._reference_pitch)
+                result.note_pc = (int(round(semitones)) + 9) % 12
         else:
             # No real signal — zero everything so wheels stay dark
             for pc in range(12):
@@ -491,8 +599,26 @@ class TunerEngine:
 
         return result
 
+    @staticmethod
+    def _ring_peak_stands_out(mags, peak_bin_f):
+        """True when the peak at (fractional) bin peak_bin_f is a lobe of its
+        own: RING_OWN_PEAK_RATIO over the larger of the two bins
+        RING_OWN_PEAK_SPAN away, where a steady partial's Hann lobe has
+        already fallen away and noise has not. Near the bottom of the
+        spectrum only the upper side exists."""
+        k = int(round(peak_bin_f))
+        if k < 1 or k >= len(mags) - 1:
+            return False
+        hi = k + RING_OWN_PEAK_SPAN
+        lo = k - RING_OWN_PEAK_SPAN
+        around = float(mags[hi]) if hi < len(mags) else 0.0
+        if lo >= 1:
+            around = max(around, float(mags[lo]))
+        return float(mags[k]) >= RING_OWN_PEAK_RATIO * around
+
     def reset_phases(self):
         """Reset all phase offsets to zero."""
+        self._ring_own_time = [[0.0] * NUM_RINGS for _ in range(12)]
         self._phase_offsets = [0.0] * 12
         self._ring_phase_offsets = [[0.0] * NUM_RINGS for _ in range(12)]
 

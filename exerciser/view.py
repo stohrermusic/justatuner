@@ -10,6 +10,8 @@ import colorsys
 import logging
 import os
 import random
+import sys
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -25,11 +27,15 @@ from exerciser.intervals import (
     NOTE_NAMES, TRANSPOSITIONS,
     note_freq, analyze_interval, transpose_note_name, freq_to_note_name,
 )
-from exerciser.engine import AudioEngine, INSTRUMENT_PRESETS
+from exerciser.engine import AudioEngine, INSTRUMENT_PRESETS, VOICING_LABELS
+from exerciser.progression import PRESETS, Progression, ProgressionPlayer
+from exerciser.progression_ui import ProgressionDialog
 from exerciser.widgets import RoundScope
 from status_lamp import StatusLamp
+from ui_dialogs import LabelButton, color_button
 from config import (get_config_dir, get_input_devices, resolve_input_device,
-                    remember_input_device)
+                    remember_input_device, get_output_devices,
+                    resolve_output_device, remember_output_device)
 
 
 # Frame rates
@@ -62,9 +68,19 @@ COLOR_LOCKED = COLOR_PHOSPHOR
 COLOR_CLOSE = COLOR_AMBER
 COLOR_FAR = COLOR_RED
 
+# The round scope is the one part of the tab that gives when the window is
+# short: full size where there is room, never under the minimum. At a fixed
+# 380 it pushed the rows below it off a 1920x1080 laptop at 150 % scaling
+# and a 1366x768 one (2026-11-25); 240 leaves a 98 px screen radius.
+SCOPE_MAX_SIZE = 380
+SCOPE_MIN_SIZE = 240
+
 LOCK_THRESHOLD = 5.0
 CLOSE_THRESHOLD = 15.0
 LISSAJOUS_POINTS = 1200
+# The PROG line's width in characters. It is part of what the window's minimum
+# width is made of; a longer progression name is cut with an ellipsis.
+PROG_LABEL_CHARS = 38
 
 PHOSPHOR_COLORS = {
     "Green":  ("#00e640", "#007a22", "#003d11"),
@@ -101,6 +117,19 @@ class ExerciserView:
         # Input options
         self.instrument = tk.StringVar(value=ex.get("instrument", "Auto"))
         self.input_device = tk.StringVar(value="Default")
+        self.output_device = tk.StringVar(value="Default")
+        self.monitoring = tk.StringVar(
+            value=ex.get("monitoring", "speakers") if ex.get("monitoring") in ("speakers", "headphones") else "speakers")
+
+        # Progression: the last one used (or the first preset), the key that
+        # advances it in manual mode, and the player while one runs.
+        try:
+            self.progression = Progression.from_dict(ex["progression"]) if ex.get("progression") else PRESETS[0]
+        except (ValueError, TypeError, KeyError, OverflowError):
+            self.progression = PRESETS[0]
+        self.advance_key = str(ex.get("advance_key") or "space")
+        self._player = None
+        self._prog_dialog = None
 
         # Visualizer mode + scope display options. The mode dispatches
         # which _draw_* method runs each frame; the color/thickness/etc.
@@ -175,6 +204,7 @@ class ExerciserView:
         # devices, but the input stream isn't started until start()).
         self.engine = AudioEngine()
         self.engine.set_instrument(self.instrument.get())
+        self.engine.monitoring = self.monitoring.get()
         # Same persisted mic as the tuner tab (resolved by name, so a
         # shuffled PortAudio index can't send us to the wrong device).
         _dev_idx = resolve_input_device(self.settings)
@@ -182,6 +212,12 @@ class ExerciserView:
         if _dev_idx is not None:
             self.input_device.set(
                 self.settings.get("audio_input_device_name") or "Default")
+        # And the saved playback device, the same way.
+        _out_idx = resolve_output_device(self.settings)
+        self.engine.set_output_device(_out_idx)
+        if _out_idx is not None:
+            self.output_device.set(
+                self.settings.get("audio_output_device_name") or "Default")
         self.engine.set_drone(
             freq=note_freq(self.root_note, self.octave),
             voicing=self.drone_voicing,
@@ -212,6 +248,7 @@ class ExerciserView:
         self._running = False
         self._scope_after_id = None
         self._analysis_after_id = None
+        self._loop_errors = set()       # timer errors already reported
 
         # Build UI inside the host-provided parent (no Tk root creation)
         self._frame = tk.Frame(parent, bg=COLOR_CHASSIS)
@@ -226,6 +263,10 @@ class ExerciserView:
         if self._running:
             return
         self._running = True
+        # By name every time, as the tuner tab does: after a device rescan
+        # the saved index may belong to another device.
+        self._sync_input_device()
+        self._sync_output_device()
         try:
             self.engine.start()
         except RuntimeError as e:
@@ -233,7 +274,9 @@ class ExerciserView:
             # everything just shows "no signal".
             logging.warning("Exerciser audio error: %s", e)
             self.engine.input_error = str(e)
+            self.engine.output_error = str(e)
         self._update_mic_status()
+        self._update_output_status()
         self._update_scope()
         self._update_analysis()
 
@@ -258,6 +301,7 @@ class ExerciserView:
         except Exception:
             pass
         self._update_mic_status()
+        self._update_output_status()
 
     def save_settings(self):
         """Push UI state into self.settings so the host can persist it."""
@@ -270,6 +314,9 @@ class ExerciserView:
             "drone_volume": self.drone_volume,
             "show_et_diff": bool(self.show_et_diff.get()),
             "instrument": self.instrument.get(),
+            "monitoring": self.monitoring.get(),
+            "progression": self.progression.to_dict(),
+            "advance_key": self.advance_key,
             "visualizer_mode": self.visualizer_mode.get(),
             "scope_color": self.scope_color.get(),
             "scope_trails": int(self.scope_trails.get()),
@@ -304,14 +351,16 @@ class ExerciserView:
         self._voicing_var = tk.StringVar(value=self.drone_voicing)
         voicing_menu = tk.Menu(drone_menu, tearoff=0)
         drone_menu.add_cascade(label="Voicing", menu=voicing_menu)
-        for val, label in [
-            ("root", "Root"), ("fifth", "Root + Fifth"),
-            ("major", "Major Triad"), ("minor", "Minor Triad"),
-        ]:
+        for val, label in VOICING_LABELS.items():
             voicing_menu.add_radiobutton(
                 label=label, variable=self._voicing_var, value=val,
                 command=self._on_voicing_changed,
             )
+
+        drone_menu.add_separator()
+        drone_menu.add_command(label="Progression...", command=self._open_progression_editor)
+        drone_menu.add_command(label="Start / Stop Progression", command=self._prog_toggle)
+        drone_menu.add_command(label="Next Chord", command=self._prog_next)
 
         # Sample submenu — load a WAV from disk, record a new one off
         # the mic, or drop the current sample and return to synth.
@@ -348,8 +397,33 @@ class ExerciserView:
         input_menu.add_cascade(label="Input Device", menu=self._device_menu)
         self._refresh_device_menu()
         input_menu.add_command(
-            label="Refresh Devices", command=self._refresh_device_menu,
+            label="Refresh Devices", command=self._on_refresh_devices,
         )
+
+        # Where the drone plays. "System Default" is whatever the OS has
+        # chosen when the stream opens, which is not always where the player
+        # is listening: a USB microphone with a headphone jack is a playback
+        # device too (2026-11-28).
+        output_menu = tk.Menu(options_menu, tearoff=0)
+        options_menu.add_cascade(label="Output", menu=output_menu)
+        self._output_menu = tk.Menu(output_menu, tearoff=0)
+        output_menu.add_cascade(label="Output Device", menu=self._output_menu)
+        self._refresh_output_menu()
+        output_menu.add_command(
+            label="Refresh Devices", command=self._on_refresh_devices,
+        )
+
+        # Speakers: the drone leaks into the mic, so the engine listens to
+        # the room for a few seconds whenever the drone starts and cancels
+        # the bleed. Headphones: nothing to cancel, no listen.
+        mon_menu = tk.Menu(options_menu, tearoff=0)
+        options_menu.add_cascade(label="Monitoring", menu=mon_menu)
+        mon_menu.add_radiobutton(
+            label="Speakers  (listen to the room, cancel the drone from the mic)",
+            variable=self.monitoring, value="speakers", command=self._on_monitoring_changed)
+        mon_menu.add_radiobutton(
+            label="Headphones  (no cancellation)",
+            variable=self.monitoring, value="headphones", command=self._on_monitoring_changed)
 
         viz_menu = tk.Menu(options_menu, tearoff=0)
         options_menu.add_cascade(label="Visualizer", menu=viz_menu)
@@ -413,11 +487,24 @@ class ExerciserView:
             fg=COLOR_GOLD, bg=COLOR_CHASSIS,
         ).pack(side="left", padx=(20, 8), pady=6)
         tk.Label(
-            top, text="Drone + pitch + Lissajous", font=("Helvetica", 9),
+            top, text="Drone + pitch + visualizer", font=("Helvetica", 9),
             fg=COLOR_CREAM_DIM, bg=COLOR_CHASSIS,
         ).pack(side="left", pady=(10, 6))
 
         tk.Frame(self._frame, bg=COLOR_GOLD, height=1).pack(fill="x", padx=15)
+
+        # PACKING ORDER IS THE LAYOUT RULE HERE. pack hands out space in the
+        # order widgets were packed, and whatever is packed last gets what
+        # is left, squeezed if there is too little. So everything of fixed
+        # size goes in first (the control panel at the bottom, then the
+        # drone and progression rows at the bottom of the left column) and
+        # the scope panel goes in last: on a short window it is the scope
+        # that gives, never a row of controls. Packed top to bottom as they
+        # appear, the last rows (root buttons, DRONE and MIC lines) were the
+        # ones cut off (2026-11-25).
+        controls = tk.Frame(self._frame, bg=COLOR_PANEL)
+        controls.pack(side="bottom", fill="x", padx=10, pady=(4, 8), ipady=4)
+        tk.Frame(self._frame, bg=COLOR_GROOVE, height=1).pack(side="bottom", fill="x", padx=15)
 
         body = tk.Frame(self._frame, bg=COLOR_CHASSIS)
         body.pack(fill="both", expand=True, padx=10, pady=(8, 4))
@@ -425,14 +512,10 @@ class ExerciserView:
         left_col = tk.Frame(body, bg=COLOR_CHASSIS)
         left_col.pack(side="left", fill="both", expand=True)
 
-        self._build_scope_panel(left_col)
-        self._build_drone_row(left_col)
+        self._build_progression_row(left_col)     # bottom of the column
+        self._build_drone_row(left_col)           # above it
+        self._build_scope_panel(left_col)         # the rest
         self._build_interval_panel(body)
-
-        tk.Frame(self._frame, bg=COLOR_GROOVE, height=1).pack(fill="x", padx=15)
-
-        controls = tk.Frame(self._frame, bg=COLOR_PANEL)
-        controls.pack(fill="x", padx=10, pady=(4, 8), ipady=4)
 
         self._build_note_controls(controls)
         tk.Frame(controls, bg=COLOR_GROOVE, width=1).pack(
@@ -441,8 +524,14 @@ class ExerciserView:
         self._build_status_section(controls)
 
     def _build_scope_panel(self, parent):
-        frame = tk.Frame(parent, bg=COLOR_CHASSIS)
-        frame.pack(expand=True, pady=(5, 2))
+        # The panel takes whatever height the column has left (it is packed
+        # last, see _build_ui); the label, scope and ratio line sit together
+        # in the middle of it, and _fit_scope sizes the scope to the panel.
+        panel = tk.Frame(parent, bg=COLOR_CHASSIS)
+        panel.pack(fill="both", expand=True, pady=(5, 2))
+        self._scope_panel = panel
+        frame = tk.Frame(panel, bg=COLOR_CHASSIS)
+        frame.pack(expand=True)
 
         # Label is dynamic — reflects the active visualizer mode.
         self.scope_mode_label = tk.Label(
@@ -452,7 +541,10 @@ class ExerciserView:
         )
         self.scope_mode_label.pack(pady=(0, 2))
 
-        self.scope = RoundScope(frame, size=380, bg=COLOR_CHASSIS)
+        # Built at the minimum, so what the tab asks for before its first
+        # layout is what it needs at the least (see min_size); _fit_scope
+        # grows it to the room there is.
+        self.scope = RoundScope(frame, size=SCOPE_MIN_SIZE, bg=COLOR_CHASSIS)
         self.scope.pack()
 
         self.ratio_label = tk.Label(
@@ -460,10 +552,28 @@ class ExerciserView:
             fg=COLOR_PHOSPHOR, bg=COLOR_CHASSIS,
         )
         self.ratio_label.pack(pady=(2, 0))
+        panel.bind("<Configure>", self._fit_scope)
+
+    def _fit_scope(self, event=None):
+        """Size the scope to its panel: as large as fits, between
+        SCOPE_MIN_SIZE and SCOPE_MAX_SIZE. The panel's own size does not
+        depend on the scope's (it is given what the column has left), so
+        this settles in one pass."""
+        panel = self._scope_panel
+        around = (self.scope_mode_label.winfo_reqheight() + 2
+                  + self.ratio_label.winfo_reqheight() + 2)
+        room = min(panel.winfo_height() - around, panel.winfo_width())
+        self.scope.set_size(max(SCOPE_MIN_SIZE, min(SCOPE_MAX_SIZE, room)))
+
+    def min_size(self):
+        """(width, height) this tab needs with the scope at its minimum."""
+        self._frame.update_idletasks()
+        spare = self.scope._size - SCOPE_MIN_SIZE
+        return self._frame.winfo_reqwidth(), self._frame.winfo_reqheight() - spare
 
     def _build_drone_row(self, parent):
         row = tk.Frame(parent, bg=COLOR_CHASSIS)
-        row.pack(pady=(2, 4))
+        row.pack(side="bottom", pady=(2, 4))      # fixed rows first; see _build_ui
 
         # DRONE switch — a labeled two-position rocker. Click OFF or ON
         # to set; the active side lights up amber (off) or red (on) like
@@ -476,14 +586,14 @@ class ExerciserView:
         ).pack(side="top", pady=(2, 0))
         positions = tk.Frame(switch_frame, bg=COLOR_GROOVE)
         positions.pack(side="top", pady=(1, 2), padx=2)
-        self.drone_off_btn = tk.Button(
+        self.drone_off_btn = color_button(
             positions, text="OFF", width=4,
             font=("Helvetica", 9, "bold"),
             relief="flat", bd=0, cursor="hand2",
             command=lambda: self._set_drone(False),
         )
         self.drone_off_btn.pack(side="left", padx=(0, 1))
-        self.drone_on_btn = tk.Button(
+        self.drone_on_btn = color_button(
             positions, text="ON", width=4,
             font=("Helvetica", 9, "bold"),
             relief="flat", bd=0, cursor="hand2",
@@ -514,7 +624,7 @@ class ExerciserView:
 
         self._octave_btns = []
         for o in range(2, 6):
-            btn = tk.Button(
+            btn = color_button(
                 row, text=str(o), width=2,
                 font=("Helvetica", 9, "bold"),
                 relief="flat", bd=0, cursor="hand2",
@@ -596,7 +706,7 @@ class ExerciserView:
 
         self.note_buttons = []
         for i, name in enumerate(NOTE_NAMES):
-            btn = tk.Button(
+            btn = color_button(
                 row1, text=name, width=3, font=("Helvetica", 9, "bold"),
                 relief="flat", bd=0, cursor="hand2",
                 command=lambda idx=i: self._select_root(idx),
@@ -604,7 +714,7 @@ class ExerciserView:
             btn.pack(side="left", padx=1)
             self.note_buttons.append(btn)
 
-        random_btn = tk.Button(
+        random_btn = color_button(
             row1, text="⚄", font=("Helvetica", 12),
             relief="flat", bd=0, cursor="hand2",
             bg=COLOR_GOLD, fg=COLOR_CHASSIS, width=2,
@@ -642,8 +752,20 @@ class ExerciserView:
         self.drone_status = tk.Label(
             frame, text="Stopped", font=("Helvetica", 10),
             fg=COLOR_CREAM_DIM, bg=COLOR_PANEL,
+            justify="left", anchor="w", wraplength=260,
         )
         self.drone_status.pack(anchor="w", pady=(2, 0))
+
+        # Where the drone is playing, or why it is not. A drone that
+        # "plays" into a device nobody is listening to looked exactly like
+        # a working one (Matt, 2026-11-28: "I cant get any soud to come out").
+        self.output_status = tk.Label(
+            frame, text="", font=("Helvetica", 8),
+            fg=COLOR_CREAM_DIM, bg=COLOR_PANEL,
+            justify="left", anchor="w", wraplength=260,
+        )
+        self.output_status.pack(anchor="w", fill="x")
+        self._output_state = None
 
         # MIC indicator: same lamp as the tuner tab. Green good, amber
         # warning with a line of text, dark when no mic input (the open
@@ -666,16 +788,64 @@ class ExerciserView:
         self.mic_status.pack(anchor="w", fill="x", pady=(2, 0))
         self._mic_state = None
 
+    def _update_bleed_status(self):
+        """DRONE status line: "Listening to the room..." while the engine
+        measures the drone's bleed, "Playing" once it is cancelling."""
+        if not self.drone_on:
+            return
+        status = self.engine.bleed_status()
+        text, fg = "Playing", COLOR_GREEN
+        if status == "listening":
+            text, fg = "Listening to the room…", COLOR_AMBER
+        elif self.drone_type == "sample" and self.monitoring.get() == "speakers":
+            # A sample is not a known set of partials, so it is not cancelled:
+            # through speakers the panel reads the drone itself.
+            text, fg = "Playing (use headphones: a sample drone hears itself)", COLOR_AMBER
+        if self.drone_status.cget("text") != text:
+            self.drone_status.config(text=text, fg=fg)
+
+    def _update_output_status(self):
+        """The line under the DRONE status: which device the drone plays
+        through, in red why there is no sound output, in amber when the saved
+        device is not the one in use."""
+        if not hasattr(self, "output_status"):
+            return
+        eng = self.engine
+        saved = self.settings.get("audio_output_device_name")
+        if not self._running:
+            text, fg = "", COLOR_CREAM_DIM
+        elif not eng.output_open():
+            why = eng.output_error
+            text, fg = (f"No sound output: {why}" if why else "No sound output"), "#FF6060"
+        elif eng._output_device is None and saved:
+            text, fg = f"Output: system default ({saved} is not connected)", COLOR_AMBER
+        elif eng.output_note:
+            text, fg = f"Output: system default ({saved or 'the chosen device'} would not open)", COLOR_AMBER
+        elif eng._output_device is None:
+            text, fg = "Output: system default", COLOR_CREAM_DIM
+        else:
+            text, fg = f"Output: {saved or 'chosen device'}", COLOR_CREAM_DIM
+        if (text, fg) != self._output_state:
+            self._output_state = (text, fg)
+            self.output_status.config(text=text, fg=fg)
+
     def _update_mic_status(self):
         """Reflect the engine's input state in the MIC lamp + text."""
         if not hasattr(self, "mic_lamp"):
             return
         eng = self.engine
         err = eng.input_error
-        if not self._running or eng._input_stream is None:
+        if not self._running or not eng.input_open():
             state, text, fg = "dark", (f"No input: {err}" if err else ""), "#FF6060"
         elif eng.silent_seconds() > SILENT_WARN_S:
             state, text, fg = "amber", "no signal", COLOR_AMBER
+        elif eng.input_filtered():
+            # The mic's own driver is removing sound (noise suppression):
+            # a held note fades after a second or two. See the user guide.
+            state, text, fg = "amber", "filtered input", COLOR_AMBER
+        elif eng.input_note:
+            name = self.settings.get("audio_input_device_name") or "the chosen microphone"
+            state, text, fg = "amber", f"Input: system default ({name} would not open)", COLOR_AMBER
         elif eng.in_sr < LOW_QUALITY_INPUT_HZ:
             state, text, fg = "amber", "low quality input", COLOR_AMBER
         else:
@@ -702,6 +872,9 @@ class ExerciserView:
     def _on_transposition_changed(self, event=None):
         self.transposition = self.trans_var.get()
         self._update_note_buttons()
+        # Give the keyboard back: the box kept it, and the key that advances
+        # a progression did nothing until something else was clicked.
+        self.root.focus_set()
 
     def _set_drone(self, on):
         """Move the DRONE switch to OFF (on=False) or ON (on=True)."""
@@ -710,6 +883,8 @@ class ExerciserView:
         self.drone_on = on
         self._update_drone_switch()
         self.engine.set_drone(on=on)
+        if not on and self._player is not None:
+            self._prog_stop()          # the drone is the progression's voice
         if on:
             self.drone_status.config(text="Playing", fg=COLOR_GREEN)
         else:
@@ -796,6 +971,10 @@ class ExerciserView:
         # already running for pitch detection — no separate stream.
         # If the engine isn't running yet, start it so the input
         # callback is firing.
+        if not self._running:
+            messagebox.showinfo("Can't record", "The latency test is using the microphone. Try again "
+                                "when it has finished.", parent=self.root)
+            return
         if not self.engine.running:
             try:
                 self.engine.start()
@@ -825,7 +1004,7 @@ class ExerciserView:
             self.engine.save_sample_wav(rec_path)
             self._current_sample_path = rec_path
         except Exception as e:
-            print(f"Couldn't persist recording: {e}")
+            logging.warning("Could not save the recording for next time: %s", e)
         msg = (f"Recorded {info['duration_s']:.1f}s.\n"
                f"Detected fundamental: {info['freq_hz']:.1f} Hz"
                + ("" if info["pitch_confident"]
@@ -871,6 +1050,155 @@ class ExerciserView:
         self._current_sample_path = path
         messagebox.showinfo("Sample saved", f"Saved to:\n{path}", parent=self.root)
 
+    def _on_monitoring_changed(self):
+        self.engine.monitoring = self.monitoring.get()
+        if self.engine.drone_on:
+            self.engine._bleed_reset()
+
+    # ------------------------------------------------------------------ #
+    #  Progression
+    # ------------------------------------------------------------------ #
+
+    def _build_progression_row(self, parent):
+        """Transport under the drone row: Start/Stop, Next, and the current
+        and next chord (or the calibration / count-in state)."""
+        row = tk.Frame(parent, bg=COLOR_CHASSIS)
+        row.pack(side="bottom", pady=(0, 4))      # fixed rows first; see _build_ui
+        tk.Label(row, text="PROG", font=("Helvetica", 7, "bold"),
+                 fg=COLOR_CREAM_DIM, bg=COLOR_CHASSIS).pack(side="left", padx=(8, 4))
+        self.prog_btn = color_button(
+            row, text="▶ Start", width=8, font=("Helvetica", 9, "bold"),
+            bg=COLOR_BEZEL, fg=COLOR_CREAM, relief="flat", bd=0, cursor="hand2",
+            activebackground=COLOR_GOLD, command=self._prog_toggle)
+        self.prog_btn.pack(side="left")
+        self.prog_next_btn = color_button(
+            row, text="⏭ Next", width=7, font=("Helvetica", 9, "bold"),
+            bg=COLOR_BEZEL, fg=COLOR_CREAM, relief="flat", bd=0, cursor="hand2",
+            activebackground=COLOR_GOLD, command=self._prog_next)
+        self.prog_next_btn.pack(side="left", padx=(4, 8))
+        self.prog_label = tk.Label(
+            row, text="", font=("Courier", 10, "bold"),
+            fg=COLOR_CREAM_DIM, bg=COLOR_CHASSIS, width=PROG_LABEL_CHARS, anchor="w")
+        self.prog_label.pack(side="left")
+        self._prog_label_text = None
+        self._prog_show_idle()
+        # The manual-advance key, wherever the focus is (not in a text field).
+        self.root.bind_all("<KeyPress>", self._on_global_key, add="+")
+
+    def _prog_show_idle(self):
+        n = len(self.progression.steps)
+        tail = f" ({n} chord{'' if n == 1 else 's'}, {self.progression.mode})"
+        name, room = self.progression.name, PROG_LABEL_CHARS - len(tail)
+        if len(name) > room:
+            name = name[:room - 1] + "…"
+        self._prog_set_label(name + tail, COLOR_CREAM_DIM)
+
+    def _prog_set_label(self, text, fg=None):
+        if text != self._prog_label_text:
+            self._prog_label_text = text
+            self.prog_label.config(text=text, fg=fg or COLOR_CREAM)
+
+    def _open_progression_editor(self):
+        if self._prog_dialog is not None and self._prog_dialog.winfo_exists():
+            self._prog_dialog.lift()
+            return
+        self._prog_dialog = ProgressionDialog(
+            self.root, self.progression, self.advance_key, get_config_dir(),
+            on_use=self._prog_use, on_key_change=self._prog_set_key)
+
+    def _prog_set_key(self, keysym):
+        self.advance_key = keysym
+
+    def _prog_use(self, progression):
+        self._prog_stop()
+        self.progression = progression
+        self._prog_show_idle()
+
+    def _prog_toggle(self):
+        if self._player is not None and self._player.state != "stopped":
+            self._prog_stop()
+        else:
+            self._prog_start()
+
+    def _prog_start(self):
+        if not self.progression.steps:
+            return
+        if not self._running:
+            return
+        if not self.drone_on:
+            self._set_drone(True)
+        self._player = ProgressionPlayer(self.progression, self.engine, self._prog_apply_chord)
+        self._player.start(time.monotonic())
+        self.prog_btn.config(text="■ Stop", bg="#5c2e2e", fg=COLOR_RED)
+        self._prog_update_label()
+
+    def _prog_stop(self):
+        if self._player is not None:
+            self._player.stop()
+        self._player = None
+        self.prog_btn.config(text="▶ Start", bg=COLOR_BEZEL, fg=COLOR_CREAM)
+        self._prog_show_idle()
+
+    def _prog_next(self):
+        if self._player is not None and self._player.state == "playing":
+            self._player.next(time.monotonic())
+            self._prog_update_label()
+
+    def _prog_apply_chord(self, root, voicing):
+        """The player's hand on the tab: root button, voicing, engine."""
+        self.root_note = root
+        self.drone_voicing = voicing
+        if hasattr(self, "_voicing_var"):
+            self._voicing_var.set(voicing)
+        self._update_note_buttons()
+        self.engine.set_drone(freq=note_freq(self.root_note, self.octave), voicing=voicing)
+
+    def _prog_tick(self):
+        if self._player is None:
+            return
+        self._player.tick(time.monotonic())
+        self._prog_update_label()
+
+    def _prog_update_label(self):
+        if self._player is None:
+            return
+        info = self._player.info(time.monotonic(), TRANSPOSITIONS.get(self.transposition, 0))
+        st = info["state"]
+        if st == "calibrating":
+            self._prog_set_label(f"Listening…  {info['current']}  ({info['cal_index'] + 1} of {info['cal_total']})", COLOR_AMBER)
+        elif st == "countin":
+            self._prog_set_label(f"Count-in {info['countin']}   then {info['current']}", COLOR_AMBER)
+        elif st == "playing":
+            nxt = f"   next {info['next']}" if info["next"] else ""
+            if info["remaining"] is not None:
+                self._prog_set_label(f"{info['current']}{nxt}   {info['remaining']:4.1f}s", COLOR_GREEN)
+            else:
+                self._prog_set_label(f"{info['current']}{nxt}   [{self.advance_key}]", COLOR_GREEN)
+        else:
+            self._prog_show_idle()
+
+    def _on_global_key(self, event):
+        """The manual-advance key: only while a progression plays, only on
+        this tab, and never while typing in a text field. A button that has
+        the focus (reached with Tab) uses the space bar itself: on Next, one
+        press moved two chords on."""
+        if self._player is None or self._player.state != "playing" or not self._running:
+            return
+        try:
+            cls = event.widget.winfo_class()
+            if cls in ("Entry", "TEntry", "Text", "Spinbox", "Listbox"):
+                return
+            if cls == "TCombobox" and str(event.widget.cget("state")) != "readonly":
+                return                 # a readonly one (TRANSPOSE) takes no text
+        except Exception:
+            return
+        key = (event.keysym or "").lower()
+        if key == "space" and (cls in ("Button", "Checkbutton", "Radiobutton", "TButton")
+                               or isinstance(event.widget, LabelButton)):
+            return
+        if key == self.advance_key.lower():
+            self._prog_next()
+
     def _on_voicing_changed(self):
         self.drone_voicing = self._voicing_var.get()
         self.engine.set_drone(voicing=self.drone_voicing)
@@ -890,6 +1218,65 @@ class ExerciserView:
                 if idx == device_index:
                     self.input_device.set(name)
                     break
+
+    def _sync_input_device(self):
+        """Point the engine and the menu's radio mark at the saved device,
+        found by name (config.resolve_input_device). Only while the engine
+        is stopped: set_input_device would reopen a running stream."""
+        idx = resolve_input_device(self.settings)
+        if not self.engine.running and idx != self.engine._input_device:
+            self.engine.set_input_device(idx)
+        name = self.settings.get("audio_input_device_name") if idx is not None else None
+        self.input_device.set(name or "Default")
+
+    def _on_refresh_devices(self):
+        """Exerciser Options > Input > Refresh Devices. PortAudio lists
+        devices once, when it starts, so re-reading its list found nothing
+        new; the host looks again with the audio stopped round it (the drone
+        pauses, and in speakers mode the room is listened to again)."""
+        hook = getattr(self, "rescan_devices", None)
+        if hook is not None:
+            hook()
+        self._sync_input_device()
+        self._sync_output_device()
+        self._refresh_device_menu()
+        self._refresh_output_menu()
+        self._update_output_status()
+
+    def _on_output_device_changed(self, device_index):
+        """Exerciser Options > Output > Output Device: play through it now
+        (the engine reopens its output and, in speakers mode, listens to the
+        room again) and save it by name."""
+        remember_output_device(self.settings, device_index)
+        self.engine.set_output_device(device_index)
+        self.output_device.set(self.settings.get("audio_output_device_name") or "Default")
+        self._update_output_status()
+
+    def _sync_output_device(self):
+        """Point the engine and the menu's radio mark at the saved playback
+        device, found by name. Only while the engine is stopped."""
+        idx = resolve_output_device(self.settings)
+        if not self.engine.running and idx != self.engine._output_device:
+            self.engine.set_output_device(idx)
+        name = self.settings.get("audio_output_device_name") if idx is not None else None
+        self.output_device.set(name or "Default")
+
+    def _refresh_output_menu(self):
+        if not hasattr(self, "_output_menu"):
+            return
+        self._output_menu.delete(0, "end")
+        self._output_menu.add_radiobutton(
+            label="System Default",
+            variable=self.output_device, value="Default",
+            command=lambda: self._on_output_device_changed(None),
+        )
+        self._output_menu.add_separator()
+        for idx, name in get_output_devices():
+            self._output_menu.add_radiobutton(
+                label=name,
+                variable=self.output_device, value=name,
+                command=lambda i=idx: self._on_output_device_changed(i),
+            )
 
     def _refresh_device_menu(self):
         if not hasattr(self, "_device_menu"):
@@ -940,7 +1327,26 @@ class ExerciserView:
     def _update_scope(self):
         if not self._running:
             return
-        root_freq = note_freq(self.root_note, self.octave)
+        try:
+            self._draw_scope()
+        except Exception:
+            self._scope_after_id = self.root.after(SCOPE_MS, self._update_scope)
+            self._report_loop_error("scope")
+        else:
+            self._scope_after_id = self.root.after(SCOPE_MS, self._update_scope)
+
+    def _report_loop_error(self, loop):
+        """An exception on one of the two timers used to end that timer: no
+        more readings, or no more picture, until the tab was left. Now the
+        next pass is already armed, and each distinct error is reported once
+        (log and dialog) rather than at every pass."""
+        exc = sys.exc_info()
+        key = (loop, exc[0], str(exc[1]))
+        if key not in self._loop_errors:
+            self._loop_errors.add(key)
+            self.root.report_callback_exception(*exc)
+
+    def _draw_scope(self):
         mode = self.visualizer_mode.get()
         if mode == "Waveform":
             self._draw_waveform()
@@ -953,8 +1359,7 @@ class ExerciserView:
         elif mode == "Garden":
             self._draw_garden()
         else:
-            self._draw_lissajous(root_freq)
-        self._scope_after_id = self.root.after(SCOPE_MS, self._update_scope)
+            self._draw_lissajous(note_freq(self.root_note, self.octave))
 
     def _on_visualizer_mode_changed(self):
         """Reset per-mode state and refresh the mode label when the user
@@ -996,8 +1401,20 @@ class ExerciserView:
     def _update_analysis(self):
         if not self._running:
             return
+        try:
+            self._analyse_once()
+        except Exception:
+            self._analysis_after_id = self.root.after(ANALYSIS_MS, self._update_analysis)
+            self._report_loop_error("analysis")
+        else:
+            self._analysis_after_id = self.root.after(ANALYSIS_MS, self._update_analysis)
+
+    def _analyse_once(self):
         freq, confidence = self.engine.get_pitch()
         self._update_mic_status()
+        self._update_output_status()
+        self._update_bleed_status()
+        self._prog_tick()
         root_freq = note_freq(self.root_note, self.octave)
 
         if freq is not None and confidence > 0.2:
@@ -1008,8 +1425,6 @@ class ExerciserView:
                 self._draw_idle()
         else:
             self._draw_idle()
-
-        self._analysis_after_id = self.root.after(ANALYSIS_MS, self._update_analysis)
 
     # ------------------------------------------------------------------ #
     #  Drawing
@@ -1089,7 +1504,6 @@ class ExerciserView:
     def _draw_waveform(self):
         """Horizontal oscilloscope: mic amplitude across the screen, time
         left → right. Reads pitch stability and tone color at a glance."""
-        import time as _time
         scope = self.scope
         if not scope._bezel_drawn:
             scope.draw_bezel()
@@ -1211,7 +1625,7 @@ class ExerciserView:
         # single tones into adjacent bins.
         window = np.hanning(n)
         spectrum = np.abs(np.fft.rfft(mic * window))
-        freqs = np.fft.rfftfreq(n, 1.0 / self.engine.sr)
+        freqs = np.fft.rfftfreq(n, 1.0 / self.engine.in_sr)
 
         # Log frequency axis from 60 Hz to 4 kHz — wide enough for any
         # sax / wind / vocal fundamental + a few harmonics, tight
@@ -1437,7 +1851,7 @@ class ExerciserView:
             n = len(mic)
             window = np.hanning(n)
             spectrum = np.abs(np.fft.rfft(mic * window))
-            freqs = np.fft.rfftfreq(n, 1.0 / self.engine.sr)
+            freqs = np.fft.rfftfreq(n, 1.0 / self.engine.in_sr)
             f_lo, f_hi = 60.0, 4000.0
             log_edges = np.logspace(np.log10(f_lo), np.log10(f_hi), N_BARS + 1)
             bar_idx = np.digitize(freqs, log_edges) - 1
@@ -1713,7 +2127,7 @@ class ExerciserView:
             return np.zeros(self.GARDEN_NUM_BARS), self._garden_centroid_smooth
         window = np.hanning(n)
         spectrum = np.abs(np.fft.rfft(mic * window))
-        freqs = np.fft.rfftfreq(n, 1.0 / self.engine.sr)
+        freqs = np.fft.rfftfreq(n, 1.0 / self.engine.in_sr)
         f_lo, f_hi = 80.0, 4000.0
         # Spectral centroid (real Hz value).
         mask = (freqs >= f_lo) & (freqs <= f_hi)
@@ -1906,10 +2320,7 @@ class ExerciserView:
         bx, by = branch["x"], branch["y"]
         tip_x = bx + perp_x * L + fwd_x * (L * 0.25)
         tip_y = by + perp_y * L + fwd_y * (L * 0.25)
-        # Two side points define the teardrop's widest cross-section
-        # at ~40% from the base.
-        side_along_x = perp_x * (W * 0.5)
-        side_along_y = perp_y * (W * 0.5)
+        # The teardrop's widest cross-section sits ~40% from the base.
         mid_x = bx + perp_x * (L * 0.4) + fwd_x * (L * 0.08)
         mid_y = by + perp_y * (L * 0.4) + fwd_y * (L * 0.08)
         # Polygon: base — mid+fwd-perp — tip — mid-fwd-perp — base.
@@ -2402,6 +2813,10 @@ class RecordSampleDialog(tk.Toplevel):
         self.grab_set()
         self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        try:   # over the app, not at the screen's top-left
+            self.geometry(f"+{parent.winfo_rootx() + 80}+{parent.winfo_rooty() + 80}")
+        except tk.TclError:
+            pass
 
         body = tk.Frame(self, bg=COLOR_CHASSIS, padx=24, pady=20)
         body.pack()
@@ -2429,7 +2844,7 @@ class RecordSampleDialog(tk.Toplevel):
         btns = tk.Frame(body, bg=COLOR_CHASSIS)
         btns.pack(pady=(4, 0))
 
-        self.stop_btn = tk.Button(
+        self.stop_btn = color_button(
             btns, text="Stop & Use", width=12,
             font=("Helvetica", 10, "bold"),
             bg="#2e5c30", fg=COLOR_GREEN,
@@ -2440,7 +2855,7 @@ class RecordSampleDialog(tk.Toplevel):
         )
         self.stop_btn.pack(side="left", padx=4)
 
-        cancel_btn = tk.Button(
+        cancel_btn = color_button(
             btns, text="Cancel", width=12,
             font=("Helvetica", 10),
             bg=COLOR_BEZEL, fg=COLOR_CREAM,
@@ -2481,7 +2896,7 @@ class RecordSampleDialog(tk.Toplevel):
         except Exception as e:
             messagebox.showerror(
                 "Recording failed",
-                f"Something went wrong saving the recording:\n\n{e}",
+                f"The recording can't be used as a drone:\n\n{e}",
                 parent=self,
             )
             info = None

@@ -8,6 +8,8 @@ read it without leaving the app.
 import tkinter as tk
 from tkinter import ttk
 
+from ui_dialogs import color_button
+
 
 GUIDE_BG = "#1a1a1a"
 GUIDE_FG = "#ddd0b8"
@@ -27,9 +29,10 @@ SECTIONS = [
         "for low bari notes and high soprano notes without changing "
         "anything.",
         "",
-        "Read the strobe like this: locked = perfectly in tune. "
-        "Drifting one stripe per second ≈ 1 cent off. The faster the "
-        "drift, the further out of tune.",
+        "Read the strobe like this: locked = perfectly in tune. The "
+        "faster the drift, the further out of tune. High notes drift "
+        "faster than low ones for the same error: one stripe per second "
+        "on the lit ring is about 4 cents at A4, 2 at A5 and 8 at A3.",
         "",
         "Controls:",
         "  • SENS: input sensitivity. Raise it if a faint note isn't "
@@ -43,10 +46,9 @@ SECTIONS = [
         "  • KEY: transposition. Pick your horn's key and the wheel "
         "labels switch to written pitch (e.g. tenor in B♭ shows D "
         "when you play concert C).",
-        "  • NOTE bias (per-wheel): shifts individual pitch classes a "
-        "few cents for systematic intonation adjustments.",
-        "  • OCT bias (per-ring): shifts each octave's reference, "
-        "useful when an instrument's octaves drift.",
+        "  • NOTE and OCT (under BIAS): how much brighter the played "
+        "note's wheel and the played octave's ring are than the rest. "
+        "They change the picture only, never the tuning.",
         "",
         "Tip: the VU meter on the right shows the closest pitch class "
         "and how flat / sharp you are. Use it for quick check-ins; "
@@ -86,7 +88,7 @@ SECTIONS = [
         "Transpose: same as the tuner — shifts the note labels to "
         "match your horn's key.",
         "",
-        "Visualizers (Options > Visualizer > Mode): six ways to see "
+        "Visualizers (Exerciser Options > Visualizer > Mode): six ways to see "
         "what's happening on the round green CRT:",
         "  • Lissajous (default) — interference between your note and "
         "the drone. A stable shape = the ratio is locked. A spinning "
@@ -129,14 +131,79 @@ SECTIONS = [
         "for understanding why some intervals (like the JI major "
         "third) feel different from the piano version.",
     ]),
+    ("Progressions", [
+        "The drone can move through a chord progression on its own, so "
+        "you practise intonation while the harmony changes under you. "
+        "Drone > Progression... opens the editor; the PROG row under the "
+        "DRONE switch starts, stops and skips.",
+        "",
+        "Pick a preset (I-IV-V-I, ii-V-I, a twelve-bar blues, the cycle "
+        "of fifths...) or type your own: a root letter with # or b, a "
+        "chord type, and an optional :length, separated by bars. For "
+        "example  C | F | G7:2 | Am. Chord types: nothing for major, m, "
+        "7 (the harmonic seventh, 7:4), maj7, m7, sus4, sus2, dim, aug, "
+        "1 for the root alone, 5 for root and fifth. The pickers add a "
+        "chord to the line for you. Save keeps it under its name; Use "
+        "puts it on the tab.",
+        "",
+        "Timing: bars at a tempo (each chord's length is in bars), "
+        "seconds per chord, or manual, where a key you choose advances "
+        "to the next chord whenever you are ready (default: the space "
+        "bar; click the key button in the editor and press the key you "
+        "want). Timed modes give you a one-bar or two-second count-in; "
+        "the PROG row shows the current chord, the next one, and the "
+        "time left. Chords are shown in your written key when TRANSPOSE "
+        "is set.",
+        "",
+        "With speakers (Exerciser Options > Monitoring), starting a "
+        "progression first sounds each chord once while the app listens "
+        "to the room, a few seconds per chord, then plays through with "
+        "no further pauses. Stay quiet during that part. A chord the "
+        "app has already heard in this session needs no second listen. "
+        "If a sound device changes while it plays, the app listens again "
+        "and goes on from the chord it was on.",
+    ]),
     ("General", [
         "Only one tab uses the microphone at a time. Switching tabs "
         "hands the mic from one engine to the other.",
         "",
-        "Input device: pick a specific mic from the Input menu in "
-        "either tab. Headphones are strongly recommended when the "
-        "drone is on — open speakers will feed the drone back into "
-        "the mic and confuse the pitch detector.",
+        "Input device: pick a specific mic in Tuner > Settings, or in "
+        "Exerciser Options > Input on the drone tab. Plugged a mic in "
+        "after starting the app? Tuner Settings looks for it each time "
+        "it opens; on the drone tab choose Input > Refresh Devices (the "
+        "drone pauses for a moment while it looks).",
+        "",
+        "The MIC lamp: green is good. Amber with \"no signal\" means the "
+        "microphone is delivering pure silence (muted, or permission "
+        "denied). Amber with \"filtered input\" means the microphone "
+        "is being cleaned up by its own driver: noise suppression, "
+        "common on a laptop's built-in mic, takes a held note for "
+        "background noise and removes it after a second or two, so the "
+        "strobe and the visualizer fade while you are still playing. "
+        "The app cannot switch that off. Turn off audio enhancements "
+        "for that microphone in your system's sound settings (Windows: "
+        "Settings > System > Sound > the microphone > Audio "
+        "enhancements > Off), or use a different microphone. Amber "
+        "with \"low quality input\" is a Bluetooth headset's "
+        "telephone-grade link.",
+        "",
+        "Output device: the drone plays through your system's default "
+        "output unless you pick another in Exerciser Options > Output > "
+        "Output Device. The line under the DRONE status says which one "
+        "is in use. No sound? Look there first: a USB microphone with "
+        "a headphone jack is a playback device too, and your system may "
+        "have switched to it when you plugged it in. Your choice is "
+        "remembered; if that device is not connected the drone plays "
+        "on the system default and the line says so.",
+        "",
+        "Speakers or headphones (Exerciser Options > Monitoring): with "
+        "speakers, the drone leaks into the mic, so whenever the drone "
+        "starts or changes note the app listens to the room for a few "
+        "seconds (the DRONE status says so) and then cancels the drone "
+        "from what the mic hears. Stay quiet during the listen. With "
+        "headphones there is nothing to cancel, so choose Headphones "
+        "and there is no listen at all. A WAV-sample drone can't be "
+        "cancelled this way; use headphones with it.",
         "",
         "Settings persist between sessions in app_settings.json "
         "under your platform's config directory (%APPDATA%, "
@@ -201,7 +268,7 @@ def open_user_guide(root):
 
     btn_row = tk.Frame(top, bg=GUIDE_BG)
     btn_row.pack(fill="x", padx=12, pady=(0, 12))
-    tk.Button(
+    color_button(
         btn_row, text="Close", command=_on_close,
         bg="#333333", fg=GUIDE_FG, relief="flat", bd=0, padx=12,
     ).pack(side="right")

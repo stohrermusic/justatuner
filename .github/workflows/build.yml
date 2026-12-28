@@ -11,8 +11,79 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: pip install ruff
+      - run: ruff check .
+
+  # Every suite in tools/, on all three desktop platforms. Windows and
+  # macOS runners have a display, so the GUI suites run for real there
+  # (the macOS job is the only place the darwin code paths ever execute:
+  # nobody on the project owns a Mac). Linux runs under xvfb. The runners
+  # have no microphone; the tuner runs on TunerEngine.synthetic_hz.
+  # Public repo: Actions minutes are free, so this runs on every push.
+  test:
     strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 xvfb
+      - name: Sound server (Linux)
+        if: runner.os == 'Linux'
+        # Best effort and evidence, never a failure (from SSC, 2026-11-12).
+        # PortAudio starts when sounddevice is imported and needs the
+        # runner's sound server; when none answers, the app and the pure
+        # math suites still run, but every GUI suite skips itself (the
+        # 2026-11-25 run: "PulseAudio_Initialize: Can't connect to server").
+        # This says in the log whether one was answering and tries to start
+        # one; run_tests.py says how many suites skipped themselves.
+        # The ubuntu-latest image has neither a server nor pactl (the first
+        # run of this step, 2026-11-25: "no pactl on this runner", and four
+        # GUI suites skipped themselves), so one is installed here first.
+        continue-on-error: true
+        run: |
+          if ! command -v pactl >/dev/null; then
+            echo "no pactl on this runner: installing a sound server"
+            sudo apt-get install -y pulseaudio pulseaudio-utils || sudo apt-get install -y pipewire-pulse pulseaudio-utils || true
+          fi
+          command -v pactl >/dev/null || { echo "still no pactl: cannot ask the sound server"; exit 0; }
+          if pactl info >/tmp/sound-server 2>&1; then head -3 /tmp/sound-server; exit 0; fi
+          echo "no sound server answering; trying to start one"
+          (pulseaudio --start --exit-idle-time=-1 2>&1 || systemctl --user start pipewire pipewire-pulse 2>&1 || true)
+          sleep 2
+          pactl load-module module-null-sink >/dev/null 2>&1 || true
+          if pactl info >/tmp/sound-server 2>&1; then head -3 /tmp/sound-server; else echo "still no sound server: PortAudio may not start on this runner"; fi
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run test suites
+        if: runner.os != 'Linux'
+        run: python tools/run_tests.py
+      - name: Run test suites (xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python tools/run_tests.py
+
+  build:
+    # Nothing is built or attached to a release unless lint and every
+    # test job passed.
+    needs: [lint, test]
+    strategy:
+      # One platform's build failing must not cancel the others': the
+      # Mac tours and the frozen-build probes are evidence we want anyway.
       fail-fast: false
       matrix:
         include:
@@ -23,7 +94,15 @@ jobs:
           - os: macos-latest
             artifact_name: JustATuner.app
             asset_name: JustATuner-macOS.zip
-          - os: ubuntu-latest
+          # Pinned, never ubuntu-latest: the binary carries the runner's own
+          # libraries (Tcl, PortAudio, Python's), and they need the C library
+          # of the system they were built on or a newer one. When
+          # ubuntu-latest moved to 26.04, SSC's 3.0 download stopped starting
+          # on every older system ("GLIBC_2.42 not found", a user,
+          # 2026-11-19). Build on the oldest image GitHub offers; the step
+          # "C library the Linux build needs" fails the job if this drifts.
+          # The test job stays on ubuntu-latest.
+          - os: ubuntu-24.04
             artifact_name: JustATuner
             asset_name: JustATuner-Linux
 
@@ -38,11 +117,36 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: C library the Linux build needs
+        if: runner.os == 'Linux'
+        # The ceiling is Ubuntu 24.04's glibc. A runner with a newer one
+        # makes a download that older systems cannot start; fail here, not
+        # on a user's machine. --selftest cannot see it: it runs the binary
+        # where it was built.
+        run: |
+          v=$(ldd --version | head -1 | grep -oE '[0-9]+\.[0-9]+$')
+          echo "building on $(. /etc/os-release && echo "$PRETTY_NAME"), glibc $v; ceiling 2.39"
+          [ "$(printf '%s\n' "$v" 2.39 | sort -V | tail -1)" = "2.39" ] || {
+            echo "::error::glibc $v is newer than 2.39: the Linux download would not start on Ubuntu 24.04"; exit 1; }
+
       - name: Install system libraries (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         # libportaudio2: sounddevice runtime. libx11-dev: wgpu links -lX11
         # at build time, so the GPU renderer crate needs it to link.
-        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libx11-dev
+        # xvfb: the frozen-build probe and the GPU suites need a display.
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libx11-dev xvfb
+
+      - name: Sound server (Linux)
+        if: runner.os == 'Linux'
+        # Best effort and evidence, never a failure; see the test job's step.
+        continue-on-error: true
+        run: |
+          command -v pactl >/dev/null || { echo "no pactl on this runner: cannot ask the sound server"; exit 0; }
+          if pactl info >/tmp/sound-server 2>&1; then head -3 /tmp/sound-server; exit 0; fi
+          echo "no sound server answering; trying to start one"
+          (pulseaudio --start --exit-idle-time=-1 2>&1 || systemctl --user start pipewire-pulse 2>&1 || true)
+          sleep 2
+          if pactl info >/tmp/sound-server 2>&1; then head -3 /tmp/sound-server; else echo "still no sound server: PortAudio may not start on this runner"; fi
 
       - name: Install Python dependencies
         run: |
@@ -66,8 +170,102 @@ jobs:
           python -m maturin build --release --manifest-path tuner_renderer/Cargo.toml
           pip install --find-links tuner_renderer/target/wheels tuner_render
 
+      # The only place CI has the GPU wheel. Runners have a software
+      # adapter (Windows: Basic Render Driver) or no Vulkan at all (Linux),
+      # so this exercises the "software adapter / init failure -> canvas"
+      # fallbacks for real; the GPU draw path itself only runs on a
+      # machine with a GPU (Matt's).
+      - name: Tuner suites with the GPU wheel
+        if: matrix.os != 'macos-latest'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a python tools/test_gpu_tuner.py
+            xvfb-run -a python tools/test_tuner_canvas.py
+          else
+            python tools/test_gpu_tuner.py
+            python tools/test_tuner_canvas.py
+          fi
+
       - name: Build with PyInstaller
         run: python build.py
+
+      # Frozen-build probe: launch what was just built with --selftest,
+      # which builds both tabs headless, runs the tuner on a synthetic
+      # tone and the drone tab, and exits 0/1. The one check that runs
+      # the shipped bundle rather than the source tree (missing hidden
+      # imports, a module bundled on the wrong platform). The .exe is a
+      # windowed app, so PowerShell must wait on it explicitly.
+      - name: Frozen-build probe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:JUSTATUNER_CONFIG_DIR = "$env:RUNNER_TEMP\selftest-profile"
+          $p = Start-Process -FilePath "dist\JustATuner.exe" -ArgumentList "--selftest" -Wait -PassThru
+          Write-Host "selftest exit code: $($p.ExitCode)"
+          Get-Content "$env:JUSTATUNER_CONFIG_DIR\app.log" -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+      - name: Frozen-build probe (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          JUSTATUNER_CONFIG_DIR="$RUNNER_TEMP/selftest-profile" dist/JustATuner.app/Contents/MacOS/JustATuner --selftest
+          cat "$RUNNER_TEMP/selftest-profile/app.log" || true
+
+      - name: Frozen-build probe (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          JUSTATUNER_CONFIG_DIR="$RUNNER_TEMP/selftest-profile" xvfb-run -a dist/JustATuner --selftest
+          cat "$RUNNER_TEMP/selftest-profile/app.log" || true
+
+      # Eyes on the Mac: nobody on the project owns one. The built .app
+      # walks every tab and dialog (`--tour all`), screenshots each, and
+      # the pictures are uploaded, once in light mode and once dark. The
+      # tuner runs on a synthetic tone (no microphone here). Never fails
+      # the build — it's for a human to look at.
+      - name: Screenshot tour of the running app (macOS, light + dark)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/tour-profile" "$RUNNER_TEMP/tour" "$RUNNER_TEMP/tour-dark"
+          JUSTATUNER_CONFIG_DIR="$RUNNER_TEMP/tour-profile" dist/JustATuner.app/Contents/MacOS/JustATuner --tour all --shots "$RUNNER_TEMP/tour" &
+          for i in $(seq 1 60); do
+            [ -f "$RUNNER_TEMP/tour/tour-done.txt" ] && break
+            sleep 3
+          done
+          pkill -f JustATuner || true
+          cat "$RUNNER_TEMP/tour/tour-done.txt" || echo "tour did not finish"
+          ls -la "$RUNNER_TEMP/tour"
+          # Dark Mode. `defaults write` alone does not change the running
+          # session (SSC's first dark tour came back light, 2026-10-06), so
+          # also try the session-wide switch, and the app forces its own
+          # windows dark with --appearance dark. tour-done.txt records each
+          # shot's measured brightness: compare the dialog stops between
+          # the two runs to see which took.
+          defaults write -g AppleInterfaceStyle Dark
+          osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' || echo "osascript dark mode refused"
+          sleep 2
+          JUSTATUNER_CONFIG_DIR="$RUNNER_TEMP/tour-profile" dist/JustATuner.app/Contents/MacOS/JustATuner --tour all --shots "$RUNNER_TEMP/tour-dark" --appearance dark &
+          for i in $(seq 1 60); do
+            [ -f "$RUNNER_TEMP/tour-dark/tour-done.txt" ] && break
+            sleep 3
+          done
+          pkill -f JustATuner || true
+          defaults delete -g AppleInterfaceStyle || true
+          osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' || true
+          cat "$RUNNER_TEMP/tour-dark/tour-done.txt" || echo "dark tour did not finish"
+          cat "$RUNNER_TEMP/tour-profile/app.log" || true
+
+      - name: Upload macOS screenshot tours (light + dark)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: mac-tour
+          path: |
+            ${{ runner.temp }}/tour/
+            ${{ runner.temp }}/tour-dark/
+          if-no-files-found: ignore
 
       - name: Verify mic permission and code signature (macOS)
         if: matrix.os == 'macos-latest'
@@ -108,9 +306,40 @@ jobs:
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:APP_VERSION" installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # The installer is what every Windows user runs, and nothing had ever
+      # run it. Install silently, launch the INSTALLED copy with --selftest,
+      # check the Start Menu shortcut, uninstall silently, and make sure the
+      # user's config folder was left alone.
+      - name: Installer round-trip (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\JustATuner-Windows-Setup-*.exe | Select-Object -First 1
+          $cfg = "$env:APPDATA\JustATuner"
+          New-Item -ItemType Directory -Force $cfg | Out-Null
+          Set-Content "$cfg\marker.txt" "keep me"
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
+          $exe = "${env:ProgramFiles}\JustATuner\JustATuner.exe"
+          if (-not (Test-Path $exe)) { throw "installed exe missing at $exe" }
+          $env:JUSTATUNER_CONFIG_DIR = "$env:RUNNER_TEMP\installed-selftest"
+          $r = Start-Process -FilePath $exe -ArgumentList "--selftest" -Wait -PassThru
+          Get-Content "$env:JUSTATUNER_CONFIG_DIR\app.log" -ErrorAction SilentlyContinue
+          if ($r.ExitCode -ne 0) { throw "installed copy's selftest exit $($r.ExitCode)" }
+          $lnk = "${env:ProgramData}\Microsoft\Windows\Start Menu\Programs\JustATuner\JustATuner.lnk"
+          if (-not (Test-Path $lnk)) { throw "Start Menu shortcut missing: $lnk" }
+          $unins = Get-ChildItem "${env:ProgramFiles}\JustATuner\unins*.exe" | Select-Object -First 1
+          $u = Start-Process -FilePath $unins.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstaller exit $($u.ExitCode)" }
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $exe) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          if (Test-Path $exe) { throw "exe still present 60 s after uninstall" }
+          if (-not (Test-Path "$cfg\marker.txt")) { throw "uninstall removed the user's config folder" }
+          Write-Host "install -> installed selftest -> Start Menu shortcut -> uninstall OK; config folder preserved"
+
       # ---------- Rename / package per-platform artifacts ----------
       - name: Rename Linux artifact
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: mv dist/JustATuner dist/JustATuner-Linux
 
       - name: Package macOS app

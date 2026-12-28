@@ -11,9 +11,13 @@ import tkinter as tk
 from tkinter import ttk, colorchooser
 import math
 import functools
+import logging
 import sys
 
+from audio_utils import pitch_or_default, sounddevice_error
 from status_lamp import StatusLamp
+
+_log = logging.getLogger(__name__)
 
 IS_MACOS = sys.platform == 'darwin'
 
@@ -45,6 +49,17 @@ else:
         _HAS_GPU_RENDERER = False
 
 
+# Consecutive GPU render() failures tolerated before the tab drops to the
+# canvas: about half a second at 60 fps.
+GPU_RENDER_FAIL_LIMIT = 30
+
+
+def _last_line(exc):
+    """Last line of an exception's text — a pyo3 PanicException is several."""
+    text = str(exc).strip()
+    return text.splitlines()[-1].strip() if text else type(exc).__name__
+
+
 # ============================================
 # CONSTANTS
 # ============================================
@@ -54,7 +69,71 @@ WHEEL_BG = "#0D0D0D"
 DIM_MULTIPLIER = 0.08     # Inactive wheel brightness
 LABEL_COLOR = "#888888"
 LABEL_ACTIVE_COLOR = "#FFFFFF"
-FRAME_RATES = {"60": 16, "90": 11, "120": 8}
+FRAME_RATES = {"60": 60.0, "90": 90.0, "120": 120.0}     # FPS setting -> frames per second
+
+
+class FramePacer:
+    """Paces an `after()` loop against a clock, so "60" is sixty frames a second.
+
+    The loop used to ask Tk for a fixed 16 ms after each frame's work. That
+    adds the work to every period, and on Windows the wait itself is rounded
+    up to the system timer tick (15.6 ms unless raised, see fine_timer), so
+    4 ms of work + after(16) was 31 ms: 32 fps on the 60 setting, measured
+    2026-11-25 (63 on the 120 setting, which is why SSC, set to 120, looked
+    twice as fast). At 32 fps the fine outer rings step more than half a
+    stripe per frame from about 8 cents off and appear to run backwards.
+
+    Call next_delay_ms once the frame's work AND its redraws are done (the
+    view calls it from an idle callback): it returns how long to wait for
+    the next frame's start on a fixed timeline, one period after the last
+    start. A frame that overran its period is followed at once, and the
+    timeline restarts from there: no debt is carried, so there is never a
+    burst of catch-up frames, and a loop that cannot keep up simply runs
+    back to back. The wait is never under 1 ms, so Tk reaches its idle work
+    (the redraws) before the next frame is due.
+    """
+
+    def __init__(self):
+        self._deadline = None
+
+    def reset(self):
+        self._deadline = None
+
+    def next_delay_ms(self, period_s, now=None):
+        if now is None:
+            import time
+            now = time.perf_counter()
+        if self._deadline is None:
+            self._deadline = now
+        self._deadline = max(self._deadline + period_s, now)
+        return max(1, int(round((self._deadline - now) * 1000.0)))
+
+
+_fine_timer_holds = 0
+
+
+def fine_timer(on):
+    """Windows: hold (True) or release (False) a 1 ms system timer tick for
+    this process. The default tick is 15.6 ms and every Tk `after()` is
+    rounded up to it, so no frame rate between 32 and 64 fps is reachable
+    without this. Held only while the tuner runs (a fine tick costs a little
+    power); calls nest. Elsewhere timers are already fine: a no-op.
+    Returns whether a hold is in effect."""
+    global _fine_timer_holds
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        winmm = ctypes.windll.winmm
+        if on:
+            if winmm.timeBeginPeriod(1) == 0:      # TIMERR_NOERROR
+                _fine_timer_holds += 1
+        elif _fine_timer_holds > 0:
+            winmm.timeEndPeriod(1)
+            _fine_timer_holds -= 1
+    except (OSError, AttributeError) as e:
+        _log.warning("Could not set the timer resolution: %s", e)
+    return _fine_timer_holds > 0
 
 # Ring segment counts (7 rings, doubling — matches patent)
 RING_SEGMENTS = [4, 8, 16, 32, 64, 128, 256]
@@ -88,6 +167,8 @@ LOW_QUALITY_INPUT_HZ = 32000
 # An open stream that has delivered nothing but exact zeros for this long
 # is treated as "no signal" (denied mic permission, muted input).
 SILENT_WARN_S = 3.0
+# While the tab shows a microphone error it tries again this often.
+MIC_RETRY_MS = 3000
 
 # --- Sensitivity gain mapping ---
 GAIN_MIN = 0.1                   # Gain at sensitivity=0%
@@ -169,6 +250,29 @@ def _annular_sector_points(cx, cy, r_inner, r_outer, angle_start, angle_end, ste
         points.append(cx + r_inner * math.cos(rad))
         points.append(cy - r_inner * math.sin(rad))
     return points
+
+
+# The wheels of the bottom row (the naturals, _tuner_compute_layout): their
+# window is a wedge that opens DOWNWARD, onto the bottom of the disc.
+BOTTOM_ROW_PITCH_CLASSES = frozenset({0, 2, 4, 5, 7, 9, 11})
+
+
+def window_phases(pitch_class, phases):
+    """A wheel's phases as its window needs them, so that a sharp note drifts
+    RIGHT in every window and a flat one left.
+
+    The engine raises a wheel's phase for a sharp note, and both renderers
+    turn a disc CLOCKWISE for a rising phase (the shader's `angle - phase`
+    with its angle clockwise from the top; StrobeWheel.update). Seen through
+    a wedge that opens upward (the top row) a clockwise disc carries its
+    stripes right; through one that opens downward (the bottom row) the same
+    turn carries them left, so the seven naturals read backwards (Matt in
+    SSC, 2026-11-12: "the wheels on the tuner on the bottom row are moving
+    in the wrong direction"; so since the tuner shipped). A bottom-row disc
+    is turned the other way instead. One place, before either renderer."""
+    if pitch_class in BOTTOM_ROW_PITCH_CLASSES:
+        return [-p for p in phases]
+    return phases
 
 
 class StrobeWheel:
@@ -313,6 +417,12 @@ class StrobeWheel:
             ring_phase_offsets: Optional list of per-ring phase offsets in degrees.
                 Each ring tracks its own octave's frequency independently.
                 If None, all rings use phase_offset.
+                A rising phase turns the disc CLOCKWISE on screen, as the
+                GPU shader does. Until 2026-11-25 this renderer turned it
+                counter-clockwise (canvas angles count that way), so the
+                canvas and the GPU drifted opposite ways for the same note
+                (measured from screen pixels: +3 deg of phase turned the
+                GPU picture +3.1 deg clockwise and the canvas one -3.1).
             ring_brightness_pct: 0-100, how much per-ring effect to apply
                 (0=uniform brightness, 100=full per-ring independent brightness)
             overall_brightness_pct: 0-100, scales the overall brightness ceiling
@@ -379,7 +489,8 @@ class StrobeWheel:
             ring_phase = ring_phases[ring_idx]
             r_inner, r_outer = self._ring_radii[ring_idx]
             for poly_id, base_start, seg_span, steps in self._segments[ring_idx]:
-                start = (base_start + ring_phase) % 360.0
+                turned = base_start - ring_phase      # canvas angles count counter-clockwise
+                start = turned % 360.0
                 end = start + seg_span
                 if not (end > vis_lo and start < vis_hi):
                     if not (end + 360.0 > vis_lo and start < vis_hi) and \
@@ -388,8 +499,7 @@ class StrobeWheel:
 
                 points = _annular_sector_points(
                     self.cx, self.cy, r_inner, r_outer,
-                    base_start + ring_phase,
-                    base_start + ring_phase + seg_span, steps
+                    turned, turned + seg_span, steps
                 )
                 self.canvas.coords(poly_id, *points)
 
@@ -453,15 +563,22 @@ class TunerView:
         self._tuner_player = None
         self._tuner_wheels = []
         self._tuner_running = False
+        self._tuner_pacer = FramePacer()
+        self._tuner_fine_timer = False   # this view holds a fine_timer(True)
         self._tuner_anim_id = None
         self._tuner_fps_times = []      # Timestamps for FPS measurement
         self._tuner_fps_display = None  # Canvas text id for FPS overlay
-        self._tuner_perf_log = []       # Collected perf samples for debug dump
-        self._tuner_perf_frame = 0      # Frame counter for perf logging
         self._tuner_perf_text = ""      # Latest perf text for FPS overlay
         self._tuner_use_gpu = False     # Set True if GPU renderer initializes
         self._gpu_renderer = None       # tuner_render.TunerRenderer instance
         self._tuner_gpu_labels = {}     # pc_index → tk.Label (GPU mode only)
+        self._tuner_gpu_fail_count = 0  # Consecutive render() failures
+        # ("audio", err) when the engine would not start, ("stream", msg)
+        # when a running stream died, None while healthy. The canvas
+        # rebuild starts with delete("all"), so the message is redrawn
+        # from this state after every rebuild (see _tuner_build_wheels_canvas).
+        self._tuner_error_state = None
+        self._tuner_retry_id = None     # pending automatic retry while it is set
 
     def create_tuner_tab(self, parent):
         """Build the Tuner tab UI."""
@@ -536,15 +653,19 @@ class TunerView:
         ctrl_frame = tk.Frame(self._tuner_main_frame, bg=ctrl_bg, padx=6, pady=6)
         ctrl_frame._skip_theme = True
         ctrl_frame.pack(fill="x", padx=5, pady=(0, 4))
-        # Three equal-weight columns, with `uniform="third"` so each
-        # column stays exactly 1/3 of the panel regardless of how wide
-        # its content is. Left third hosts all three slider groups,
-        # middle third the motor pilot, right third the VU meter.
+        self._tuner_ctrl_frame = ctrl_frame
+        # Two equal side columns and a middle one that takes only what the
+        # motor pilot asks for. The sides being equal keeps the pilot in
+        # the middle of the bar. Until 2026-11-25 this was three equal
+        # thirds: the groups ask for 346, 157 and 258 px, so the left one
+        # overflowed below about 1070 px of window while the middle third
+        # had 190 px to spare (Matt: "when run in a smaller window,
+        # controls get cut off"). Now the bar fits from about 890 px.
         # Children are placed without an `ew` sticky so they hug their
         # content width and center inside their column.
-        ctrl_frame.columnconfigure(0, weight=1, uniform="third")
-        ctrl_frame.columnconfigure(1, weight=1, uniform="third")
-        ctrl_frame.columnconfigure(2, weight=1, uniform="third")
+        ctrl_frame.columnconfigure(0, weight=1, uniform="side")
+        ctrl_frame.columnconfigure(1, weight=0)
+        ctrl_frame.columnconfigure(2, weight=1, uniform="side")
 
         # Left third — wraps the three slider groups (DISP / PITCH /
         # BIAS) in a single frame so they stay together and center as
@@ -637,7 +758,7 @@ class TunerView:
         pitch_sliders = _make_slider_group(left_third, 1, _("PITCH"), padx=(0, 14))
 
         self._tuner_pitch_var = tk.DoubleVar(
-            value=tuner_settings.get("reference_pitch", 440.0))
+            value=pitch_or_default(tuner_settings.get("reference_pitch", 440.0)))
         _make_vslider(pitch_sliders, _("A ="), self._tuner_pitch_var, 420, 460, 0,
                       cmd=lambda v: self._tuner_on_pitch_changed(),
                       resolution=1, value_fmt=lambda v: f"{v:.0f} Hz")
@@ -807,7 +928,7 @@ class TunerView:
         # Apply saved settings
         try:
             self._tuner_engine.set_reference_pitch(float(self._tuner_pitch_var.get()))
-        except ValueError:
+        except (ValueError, tk.TclError):   # a DoubleVar holding a non-number raises TclError on get()
             pass
         self._tuner_engine.set_sensitivity(self._tuner_sens_var.get())
 
@@ -839,8 +960,11 @@ class TunerView:
             msg = _("The Stroboscopic Tuner is not available on this system.\n\n"
                     "If you see this on Windows, try reinstalling the app.\n\n"
                     "All other features work normally.")
+        reason = sounddevice_error()
+        if reason:
+            msg += "\n\n" + _("Reason: {reason}").format(reason=reason)
         tk.Label(frame, text=msg, bg=bg, fg="#AAAAAA",
-                 font=("Helvetica", 12), justify="center").pack(expand=True)
+                 font=("Helvetica", 12), justify="center", wraplength=700).pack(expand=True)
 
     # ------------------------------------------------------------------
     # WHEEL CREATION & LAYOUT
@@ -897,30 +1021,53 @@ class TunerView:
 
         bg = self._tuner_faceplate_color
 
-        # Initialize or resize the GPU renderer
+        # Initialize or resize the GPU renderer. A wgpu panic arrives as
+        # pyo3's PanicException, a BaseException — "except Exception" lets
+        # it through into Tk's callback. Catch BaseException at every call
+        # that can touch the surface, and never retry the GPU on this frame.
         if self._gpu_renderer is None:
             frame.update_idletasks()  # ensure native window exists
+            if not frame.winfo_viewable():
+                # A Configure can arrive before the toplevel is shown (the
+                # tour's un-maximize + geometry, 2026-10-06): a swapchain on
+                # a window that is not yet visible fails Surface::configure
+                # with "Invalid surface". Leave the wheels unbuilt; the
+                # animate loop builds them once the frame is on screen.
+                return
             try:
                 hwnd = frame.winfo_id()
                 self._gpu_renderer = tuner_render.TunerRenderer(hwnd, w, h)
                 self._gpu_renderer.set_stripe_color(self._tuner_color)
                 self._gpu_renderer.set_faceplate_color(bg)
-            except (Exception, BaseException) as e:
-                print(f"GPU renderer init failed, falling back to canvas: {e}")
-                self._tuner_use_gpu = False
-                self._gpu_renderer = None
-                # Create canvas and rebuild with canvas path
-                self._tuner_canvas = tk.Canvas(
-                    self._tuner_main_frame, bg=bg,
-                    highlightthickness=0, borderwidth=0)
-                self._tuner_canvas._dark_canvas = True
-                self._tuner_canvas.pack(fill="both", expand=True, padx=5, pady=(5, 0))
-                self._tuner_canvas.bind("<Configure>", self._tuner_on_canvas_resize)
-                self._tuner_build_wheels_canvas()
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as e:
+                self._tuner_gpu_fallback(f"init failed: {_last_line(e)}")
                 return
+            info = self._tuner_gpu_adapter_info()
+            if info is not None:
+                # WARNING so it reaches app.log (the root logger records
+                # nothing lower): this is the line a field report needs.
+                _log.warning("Tuner GPU renderer: %s via %s (%s), present mode %s",
+                             info[0], info[1], info[2], self._tuner_gpu_present_mode())
+                if info[2] == "Cpu" or "basic render driver" in info[0].lower():
+                    # A software rasterizer counts as no GPU: slower than
+                    # the canvas and silent. llvmpipe reports device_type
+                    # Cpu; Windows' WARP ("Microsoft Basic Render Driver")
+                    # reports IntegratedGpu under Dx12 (CI, 2026-10-06), so
+                    # it is caught by name.
+                    self._gpu_renderer = None
+                    self._tuner_gpu_fallback(f"software rasterizer only ({info[0]})")
+                    return
         else:
-            self._gpu_renderer.resize(w, h)
-            self._gpu_renderer.set_faceplate_color(bg)
+            try:
+                self._gpu_renderer.resize(w, h)
+                self._gpu_renderer.set_faceplate_color(bg)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as e:
+                self._tuner_gpu_fallback(f"resize to {w}x{h} failed: {_last_line(e)}")
+                return
 
         # Set wheel layout (list of tuples for the Rust side)
         positions = [(cx, cy, radius, is_up) for (_, cx, cy, radius, is_up) in layout]
@@ -953,6 +1100,80 @@ class TunerView:
 
         self._tuner_update_labels()
         self._tuner_wheels_built = True
+
+    def _tuner_gpu_adapter_info(self):
+        """(name, backend, device_type) of the GPU adapter, or None."""
+        getter = getattr(self._gpu_renderer, 'adapter_info', None)
+        if getter is None:
+            return None
+        try:
+            return tuple(getter())
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:
+            return None
+
+    def _tuner_gpu_present_mode(self):
+        getter = getattr(self._gpu_renderer, 'present_mode', None)
+        try:
+            return getter() if getter else "?"
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:
+            return "?"
+
+    def _tuner_gpu_render_failed(self, exc):
+        """One failed render() is a dropped frame; a run of them is a dead
+        GPU path. Returns True once the tab has switched to the canvas."""
+        self._tuner_gpu_fail_count += 1
+        if self._tuner_gpu_fail_count == 1:
+            _log.warning("Tuner GPU render failed: %s", _last_line(exc))
+        if self._tuner_gpu_fail_count >= GPU_RENDER_FAIL_LIMIT:
+            self._tuner_gpu_fallback(
+                f"{self._tuner_gpu_fail_count} consecutive render failures; "
+                f"last: {_last_line(exc)}")
+            return True
+        return False
+
+    def _tuner_gpu_fallback(self, reason):
+        """Leave GPU mode for good and put the canvas renderer in its place.
+
+        One path for every way the GPU can fail: init, a resize that
+        raised, repeated render failures, a software-only adapter. A failed
+        Surface::configure leaves the surface dead, so there is no retrying
+        the GPU on the same frame — from here on this tab is a canvas tab
+        until the app restarts. Logged with the reason, and the CPU-mode
+        notice says the renderer was unavailable rather than uninstalled.
+        """
+        _log.warning("Tuner GPU renderer unavailable, falling back to canvas: %s", reason)
+        self._tuner_use_gpu = False
+        self._gpu_renderer = None
+        self._tuner_gpu_fail_count = 0
+        for lbl in self._tuner_gpu_labels.values():
+            lbl.destroy()
+        self._tuner_gpu_labels = {}
+
+        bg = self._tuner_faceplate_color
+        gpu_frame = getattr(self, '_tuner_gpu_frame', None)
+        self._tuner_canvas = tk.Canvas(
+            self._tuner_main_frame, bg=bg,
+            highlightthickness=0, borderwidth=0)
+        self._tuner_canvas._dark_canvas = True
+        pack_kw = dict(fill="both", expand=True, padx=5, pady=(5, 0))
+        if gpu_frame is not None and gpu_frame.winfo_manager():
+            # Take the GPU frame's slot so the canvas sits above the controls.
+            self._tuner_canvas.pack(before=gpu_frame, **pack_kw)
+            gpu_frame.pack_forget()
+        else:
+            self._tuner_canvas.pack(**pack_kw)
+        self._tuner_canvas.bind("<Configure>", self._tuner_on_canvas_resize)
+        if not IS_MACOS and not hasattr(self, '_cpu_mode_lbl'):
+            self._cpu_mode_lbl = tk.Label(
+                self._tuner_main_frame,
+                text=_("CPU mode (low FPS) — GPU renderer unavailable; see Help > Open Log File"),
+                bg=bg, fg="#555555", font=("Helvetica", 8))
+            self._cpu_mode_lbl.place(relx=0.5, y=6, anchor="n")
+        self._tuner_build_wheels_canvas()
 
     def _tuner_build_wheels_canvas(self):
         """Canvas path: create StrobeWheel objects (original approach)."""
@@ -987,6 +1208,14 @@ class TunerView:
 
         self._tuner_update_labels()
         self._tuner_wheels_built = True
+        # delete("all") above wiped any error message; put it back, or a user
+        # with no microphone sees dark wheels and no explanation after the
+        # first resize (first seen on SSC's Mac no-mic tour, 2026-10-06).
+        state = self._tuner_error_state
+        if state and state[0] == "audio":
+            self._tuner_draw_audio_error()
+        elif state and state[0] == "stream":
+            self._tuner_show_stream_error(state[1])
 
     # ------------------------------------------------------------------
     # SHARED HELPERS
@@ -1144,13 +1373,10 @@ class TunerView:
         # Quadratic curve: fine control at low end, faster ramp at high end
         sens = self._tuner_sens_var.get() / 100.0
         vu_gain = GAIN_MIN + (sens ** 2) * GAIN_RANGE
-        best_pc = -1
-        best_mag = 0.0
-        for pc in range(12):
-            m = result.magnitudes[pc] * vu_gain
-            if m > best_mag:
-                best_mag = m
-                best_pc = pc
+        best_mag = max(result.magnitudes) * vu_gain
+        best_pc = result.note_pc        # the engine's; neighbouring wheels can tie
+        if best_pc < 0 and best_mag > 0:
+            best_pc = result.magnitudes.index(max(result.magnitudes))
 
         target_cents = 0.0
         if best_pc < 0 or best_mag < VU_SIGNAL_THRESHOLD:
@@ -1231,7 +1457,7 @@ class TunerView:
             if self._tuner_engine:
                 self._tuner_engine.set_reference_pitch(hz)
                 self._tuner_ref_notes = _build_ref_notes(hz)
-        except ValueError:
+        except (ValueError, tk.TclError):
             pass
 
     def _tuner_on_sensitivity_changed(self, value=None):
@@ -1248,6 +1474,12 @@ class TunerView:
         dlg.resizable(False, False)
         dlg.transient(self.root)
         dlg.grab_set()
+        # Over the app, not at the screen's top-left where the WM drops a
+        # positionless Toplevel (seen in the tour screenshots, 2026-10-06).
+        try:
+            dlg.geometry(f"+{self.root.winfo_rootx() + 80}+{self.root.winfo_rooty() + 80}")
+        except tk.TclError:
+            pass
 
         bg = "systemWindowBackgroundColor" if IS_MACOS else "#F0EAD6"
         fg = "black"
@@ -1257,6 +1489,11 @@ class TunerView:
         # --- Input device ---
         from config import (get_input_devices, resolve_input_device,
                             remember_input_device)
+        if sys.platform != 'linux':
+            # PortAudio lists devices once, when it starts: a microphone
+            # plugged in since then is found only by a rescan (the host stops
+            # and restarts the audio round it). Linux shows no picker.
+            self._tuner_rescan_devices()
         devices = get_input_devices()
         if devices:
             mic_row = tk.Frame(frame, bg=bg)
@@ -1281,6 +1518,11 @@ class TunerView:
                 dev_indices = [None] + [idx for idx, _ in devices]
 
                 mic_var = tk.StringVar(value=_("System Default"))
+                # The combobox holds only the Tcl variable NAME; when this
+                # function returns, the Python StringVar is collected and
+                # tkinter unsets the Tcl variable, so the box went blank
+                # (tour screenshot, 2026-10-06). Keep it alive with the dialog.
+                dlg._mic_var = mic_var
                 if current_dev is not None:
                     for idx, name in devices:
                         if idx == current_dev:
@@ -1300,13 +1542,16 @@ class TunerView:
                     sel = mic_combo.current()
                     dev_idx = dev_indices[sel] if sel >= 0 else None
                     remember_input_device(self.settings, dev_idx)
-                    # Restart engine with new device
-                    if self._tuner_engine and self._tuner_engine.is_running:
+                    # Restart on the new device through _tuner_start, which
+                    # looks the device up by name, checks that it opened and
+                    # shows the error when it did not (a raw engine.start()
+                    # failure left frozen wheels with the pilot lit; SSC,
+                    # 2026-06-09). Also when the tuner had failed to start:
+                    # the device just picked may be the first that works.
+                    if self._tuner_engine and (self._tuner_engine.is_running
+                                               or self._tuner_error_state):
                         self._tuner_stop()
-                        self._tuner_engine.start(device=dev_idx)
-                        self._tuner_running = True
-                        self._tuner_set_pilot(True)
-                        self._tuner_animate()
+                        self._tuner_start()
 
                 mic_combo.bind("<<ComboboxSelected>>", on_mic_changed)
 
@@ -1316,11 +1561,15 @@ class TunerView:
         bl_lbl = tk.Label(color_row, text=_("Backlight Color:"), bg=bg, fg=fg,
                           font=("Helvetica", 10))
         bl_lbl.pack(side="left", padx=(0, 8))
-        color_swatch = tk.Button(
-            color_row, text="  ", bg=self._tuner_color, width=4,
-            relief="raised", bd=1
-        )
-        color_swatch.pack(side="left")
+        # Swatches are canvases, not buttons: Aqua ignores a tk.Button's bg,
+        # so on a Mac the colour buttons were blank (CI tour, 2026-10-06).
+        def _swatch(parent, color):
+            c = tk.Canvas(parent, width=36, height=20, bg=color, bd=1,
+                          relief="raised", highlightthickness=0, cursor="hand2")
+            c.pack(side="left")
+            return c
+
+        color_swatch = _swatch(color_row, self._tuner_color)
         bl_tip = _("Color of the strobe-disc segments — the lit stripes "
                    "you see rotating on each wheel. Click the swatch to pick.")
         add_tooltip(bl_lbl, bl_tip)
@@ -1340,7 +1589,7 @@ class TunerView:
                     for wheel in self._tuner_wheels:
                         wheel.set_color(self._tuner_color)
 
-        color_swatch.configure(command=pick_stripe_color)
+        color_swatch.bind("<Button-1>", lambda e: pick_stripe_color())
 
         # --- Faceplate color ---
         fp_row = tk.Frame(frame, bg=bg)
@@ -1348,11 +1597,7 @@ class TunerView:
         fp_lbl = tk.Label(fp_row, text=_("Faceplate Color:"), bg=bg, fg=fg,
                           font=("Helvetica", 10))
         fp_lbl.pack(side="left", padx=(0, 8))
-        fp_swatch = tk.Button(
-            fp_row, text="  ", bg=self._tuner_faceplate_color, width=4,
-            relief="raised", bd=1
-        )
-        fp_swatch.pack(side="left")
+        fp_swatch = _swatch(fp_row, self._tuner_faceplate_color)
         fp_tip = _("Background color behind the strobe wheels. Click the "
                    "swatch to pick.")
         add_tooltip(fp_lbl, fp_tip)
@@ -1380,7 +1625,7 @@ class TunerView:
                     self._tuner_wheels_built = False
                     self._tuner_build_wheels()
 
-        fp_swatch.configure(command=pick_faceplate_color)
+        fp_swatch.bind("<Button-1>", lambda e: pick_faceplate_color())
 
         # --- Show FPS ---
         fps_cb = tk.Checkbutton(
@@ -1404,6 +1649,14 @@ class TunerView:
     # ANIMATION LOOP
     # ------------------------------------------------------------------
 
+    def _tuner_rescan_devices(self):
+        """Have the host look for audio devices again (JustATunerApp sets
+        `rescan_devices`; it stops and restarts the audio round the rescan).
+        Without a host the list stays as PortAudio first saw it."""
+        hook = getattr(self, "rescan_devices", None)
+        if hook is not None:
+            hook()
+
     def _tuner_start(self):
         """Start the tuner (audio capture + animation)."""
         if not self._tuner_engine:
@@ -1422,24 +1675,45 @@ class TunerView:
         device = resolve_input_device(self.settings)
         success, err = self._tuner_engine.start(device=device)
         if not success:
+            self._tuner_error_state = ("audio", err)
+            self._tuner_update_mic_label()   # lamp dark: no input
+            self._tuner_arm_retry()
             if self._tuner_use_gpu and hasattr(self, '_tuner_error_lbl'):
                 self._tuner_error_lbl.configure(text=_("Audio error: {err}").format(err=err))
                 self._tuner_error_lbl.place(relx=0.5, rely=0.5, anchor="center")
                 self._tuner_error_lbl.lift()
             elif self._tuner_canvas:
-                self._tuner_canvas.create_text(
-                    self._tuner_canvas.winfo_width() / 2,
-                    self._tuner_canvas.winfo_height() / 2,
-                    text=_("Audio error: {err}").format(err=err),
-                    fill="#FF4444", font=("Helvetica", 12),
-                    tags="error"
-                )
+                self._tuner_draw_audio_error()
             return
 
+        self._tuner_error_state = None
+        self._tuner_cancel_retry()
         self._tuner_running = True
+        self._tuner_pacer.reset()
+        self._tuner_hold_fine_timer(True)
         self._tuner_set_pilot(True)
         self._tuner_update_mic_label()
         self._tuner_animate()
+
+    def _tuner_hold_fine_timer(self, on):
+        """Hold the 1 ms timer tick while the frame loop runs, and give it
+        back the moment it stops (every path that clears _tuner_running)."""
+        if on and not self._tuner_fine_timer:
+            self._tuner_fine_timer = fine_timer(True)
+        elif not on and self._tuner_fine_timer:
+            fine_timer(False)
+            self._tuner_fine_timer = False
+
+    def _tuner_draw_audio_error(self):
+        """Draw the 'Audio error' message on the canvas (tag "error")."""
+        state = self._tuner_error_state
+        if not state or self._tuner_canvas is None:
+            return
+        c = self._tuner_canvas
+        c.delete("error")
+        c.create_text(c.winfo_width() / 2, c.winfo_height() / 2,
+                      text=_("Audio error: {err}").format(err=state[1]),
+                      fill="#FF4444", font=("Helvetica", 12), tags="error")
 
     def _tuner_update_mic_label(self):
         """Refresh the MIC lamp + text. Cheap enough to call every frame:
@@ -1454,6 +1728,10 @@ class TunerView:
             state, text = "dark", ""
         elif eng.silent_seconds() > SILENT_WARN_S:
             state, text = "amber", _("no signal")
+        elif eng.input_filtered():
+            # The mic's own driver is removing sound (noise suppression):
+            # a held note fades after a second or two. See the user guide.
+            state, text = "amber", _("filtered input")
         elif eng.sample_rate < LOW_QUALITY_INPUT_HZ:
             state, text = "amber", _("low quality input")
         else:
@@ -1466,6 +1744,8 @@ class TunerView:
     def _tuner_stop(self):
         """Stop the tuner (audio + animation)."""
         self._tuner_running = False
+        self._tuner_cancel_retry()
+        self._tuner_hold_fine_timer(False)
         self._tuner_set_pilot(False)
         if self._tuner_anim_id is not None:
             try:
@@ -1492,6 +1772,11 @@ class TunerView:
         if self._tuner_engine and self._tuner_engine.last_error:
             self._tuner_show_stream_error(self._tuner_engine.last_error)
             return
+
+        if not self._tuner_wheels_built:
+            # The GPU path declines to build on a frame that is not yet on
+            # screen; retry each frame until it is.
+            self._tuner_build_wheels()
 
         if self._tuner_engine and self._tuner_engine.is_running:
             import time as _time
@@ -1527,7 +1812,7 @@ class TunerView:
                 for i in range(12):
                     if magnitudes[i] > MAGNITUDE_THRESHOLD:
                         spin_mags.append(magnitudes[i])
-                        ring_phases.append(list(result.ring_phase_offsets[i]))
+                        ring_phases.append(window_phases(i, list(result.ring_phase_offsets[i])))
                     else:
                         spin_mags.append(0.0)
                         ring_phases.append([0.0] * NUM_RINGS)
@@ -1544,8 +1829,13 @@ class TunerView:
                         oct_pct,
                         float(self._tuner_overall_brightness),
                     )
-                except Exception:
-                    pass  # frame drop, not fatal
+                    self._tuner_gpu_fail_count = 0
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except BaseException as e:
+                    # A Rust panic is a BaseException; one is a dropped frame,
+                    # a run of them switches this tab to the canvas.
+                    self._tuner_gpu_render_failed(e)
 
                 # Update label brightness based on magnitude
                 for pc_idx, lbl in self._tuner_gpu_labels.items():
@@ -1564,8 +1854,8 @@ class TunerView:
                     ring_mags = [min(1.0, rm * gain)
                                  for rm in result.ring_magnitudes[i]]
                     if mag > MAGNITUDE_THRESHOLD:
-                        phase = result.phase_offsets[i]
-                        rp = list(result.ring_phase_offsets[i])
+                        phase = window_phases(i, [result.phase_offsets[i]])[0]
+                        rp = window_phases(i, list(result.ring_phase_offsets[i]))
                     else:
                         phase = 0.0
                         mag = 0.0
@@ -1586,7 +1876,7 @@ class TunerView:
 
             _t3 = _time.perf_counter()
 
-            # Perf logging
+            # Timings for the on-screen frame rate line
             if self._tuner_show_fps.get():
                 analyze_ms = (_t1 - _t0) * 1000
                 wheel_ms = (_t2 - _t1) * 1000
@@ -1599,33 +1889,6 @@ class TunerView:
                     f"vu:{vu_ms:.0f}ms "
                     f"total:{total_ms:.0f}ms"
                 )
-
-                self._tuner_perf_frame += 1
-                active_wheels = sum(1 for m in result.magnitudes if m > MAGNITUDE_THRESHOLD)
-                display_w = (self._tuner_gpu_frame.winfo_width()
-                             if self._tuner_use_gpu and hasattr(self, '_tuner_gpu_frame')
-                             else self._tuner_canvas.winfo_width() if self._tuner_canvas else 0)
-                display_h = (self._tuner_gpu_frame.winfo_height()
-                             if self._tuner_use_gpu and hasattr(self, '_tuner_gpu_frame')
-                             else self._tuner_canvas.winfo_height() if self._tuner_canvas else 0)
-                sample = {
-                    'frame': self._tuner_perf_frame,
-                    'analyze_ms': round(analyze_ms, 1),
-                    'wheel_ms': round(wheel_ms, 1),
-                    'vu_ms': round(vu_ms, 1),
-                    'total_ms': round(total_ms, 1),
-                    'active_wheels': active_wheels,
-                    'gpu': self._tuner_use_gpu,
-                    'canvas_w': display_w,
-                    'canvas_h': display_h,
-                }
-                self._tuner_perf_log.append(sample)
-
-                if len(self._tuner_perf_log) >= 300:
-                    try:
-                        self._tuner_dump_perf_log()
-                    except Exception:
-                        self._tuner_perf_log = []  # discard on error
 
         # FPS measurement — average over 1 second, display update once per second
         if self._tuner_show_fps.get():
@@ -1651,87 +1914,28 @@ class TunerView:
                 self._tuner_update_fps_display("")
                 self._tuner_fps_last_update = 0.0
 
-        interval = FRAME_RATES.get(self._tuner_fps_var.get(), 16)
+        # The next frame is armed from an idle callback, i.e. after Tk has run
+        # this frame's redraws, and the wait is worked out then, so it covers
+        # the redraw as well as the work. Arming it here with a short wait let
+        # the timer come due first on the canvas path, whose redraw is long:
+        # frames started before the picture had been drawn (the gate in
+        # test_tuner_canvas caught it, 2026-11-25).
         try:
-            self._tuner_anim_id = self.root.after(interval, self._tuner_animate)
+            self._tuner_anim_id = self.root.after_idle(self._tuner_arm_next_frame)
         except tk.TclError:
             pass  # Root window destroyed during shutdown
 
-    def _tuner_dump_perf_log(self):
-        """Write collected perf samples to a debug log file."""
-        import os
-        import tempfile
-        tools_dir = os.path.join(os.path.dirname(__file__), 'tools')
-        if os.path.isdir(tools_dir):
-            log_path = os.path.join(tools_dir, 'tuner_perf.log')
-        else:
-            log_path = os.path.join(tempfile.gettempdir(), 'tuner_perf.log')
-        samples = self._tuner_perf_log
-        self._tuner_perf_log = []
-
-        if not samples:
+    def _tuner_arm_next_frame(self):
+        """Idle callback: schedule the next frame on the pacer's timeline."""
+        if not self._tuner_running:
+            self._tuner_anim_id = None
             return
-
-        n = len(samples)
-        def avg(key): return sum(s.get(key, 0) for s in samples) / n
-        def mx(key): return max(s.get(key, 0) for s in samples)
-        def mn(key): return min(s.get(key, 0) for s in samples)
-
-        fps_times = self._tuner_fps_times
-        if len(fps_times) >= 2:
-            elapsed = fps_times[-1] - fps_times[0]
-            actual_fps = (len(fps_times) - 1) / elapsed if elapsed > 0 else 0
-        else:
-            actual_fps = 0
-
-        is_gpu = samples[0].get('gpu', False) if samples else False
-
-        with open(log_path, 'a') as f:
-            import time as _time
-            f.write(f"\n{'='*70}\n")
-            f.write(f"Tuner Perf Log — {_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(f"{'='*70}\n")
-            f.write(f"Renderer: {'GPU (wgpu)' if is_gpu else 'Canvas'}\n")
-            f.write(f"Frames sampled: {n}\n")
-            f.write(f"Actual FPS: {actual_fps:.1f}\n")
-            f.write(f"Target FPS: {self._tuner_fps_var.get()}\n")
-            f.write(f"Display size: {samples[-1].get('canvas_w', 0)}x{samples[-1].get('canvas_h', 0)}\n\n")
-
-            f.write(f"{'Metric':25s} {'Avg':>8s} {'Min':>8s} {'Max':>8s}\n")
-            f.write(f"{'-'*25} {'-'*8} {'-'*8} {'-'*8}\n")
-            for key, label in [
-                ('analyze_ms', 'FFT analyze'),
-                ('wheel_ms', 'Wheel rendering'),
-                ('vu_ms', 'VU meter'),
-                ('total_ms', 'Total frame'),
-                ('active_wheels', 'Active wheels (signal)'),
-            ]:
-                f.write(f"{label:25s} {avg(key):8.1f} {mn(key):8.1f} {mx(key):8.1f}\n")
-
-            # Histogram of total frame time
-            f.write("\nFrame time distribution:\n")
-            buckets = [0]*10  # 0-10, 10-20, ... 90-100+ ms
-            for s in samples:
-                b = min(9, int(s['total_ms'] / 10))
-                buckets[b] += 1
-            for i, count in enumerate(buckets):
-                lo = i * 10
-                hi = (i + 1) * 10 if i < 9 else "+"
-                bar = '#' * (count * 50 // n) if n > 0 else ''
-                f.write(f"  {lo:3d}-{hi:>3s}ms: {count:4d} ({count*100//n:2d}%) {bar}\n")
-
-            # Sample of individual frames (first 20)
-            f.write("\nFirst 20 frames:\n")
-            f.write(f"{'Frame':>6s} {'Analyze':>8s} {'Wheels':>8s} {'VU':>6s} "
-                    f"{'Total':>8s} {'Active':>7s}\n")
-            for s in samples[:20]:
-                f.write(f"{s.get('frame',0):6d} {s.get('analyze_ms',0):7.1f}ms "
-                        f"{s.get('wheel_ms',0):7.1f}ms {s.get('vu_ms',0):5.1f}ms "
-                        f"{s.get('total_ms',0):7.1f}ms {s.get('active_wheels',0):7d}\n")
-
-            f.write(f"\n{'='*70}\n\n")
-
-        print(f"[Tuner] Perf log written to {log_path} ({n} frames)")
+        fps = FRAME_RATES.get(self._tuner_fps_var.get(), 60.0)
+        delay = self._tuner_pacer.next_delay_ms(1.0 / fps)
+        try:
+            self._tuner_anim_id = self.root.after(delay, self._tuner_animate)
+        except tk.TclError:
+            pass  # Root window destroyed during shutdown
 
     def _tuner_update_fps_display(self, text):
         """Update the FPS counter overlay."""
@@ -1756,7 +1960,10 @@ class TunerView:
 
     def _tuner_show_stream_error(self, error_msg):
         """Show audio stream error with a retry option."""
+        self._tuner_error_state = ("stream", error_msg)
         self._tuner_running = False
+        self._tuner_arm_retry()
+        self._tuner_hold_fine_timer(False)
         self._tuner_set_pilot(False)
         self._tuner_update_mic_label()
         if self._tuner_use_gpu and hasattr(self, '_tuner_error_lbl'):
@@ -1781,8 +1988,29 @@ class TunerView:
             c.tag_bind("error_retry", "<Button-1>",
                        lambda e: self._tuner_retry())
 
+    def _tuner_arm_retry(self):
+        """Try the microphone again in a few seconds, for as long as this tab
+        is showing an error. The drone tab has always done this; here a
+        microphone that came back stayed dead until someone clicked."""
+        self._tuner_cancel_retry()
+        self._tuner_retry_id = self.root.after(MIC_RETRY_MS, self._tuner_auto_retry)
+
+    def _tuner_cancel_retry(self):
+        if self._tuner_retry_id is not None:
+            try:
+                self.root.after_cancel(self._tuner_retry_id)
+            except tk.TclError:
+                pass
+            self._tuner_retry_id = None
+
+    def _tuner_auto_retry(self):
+        self._tuner_retry_id = None
+        if self._tuner_error_state and not self._tuner_running:
+            self._tuner_retry()
+
     def _tuner_retry(self):
         """Retry starting the tuner after a stream error."""
+        self._tuner_cancel_retry()
         if self._tuner_engine:
             self._tuner_engine.last_error = None
         if self._tuner_use_gpu and hasattr(self, '_tuner_error_lbl'):

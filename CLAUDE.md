@@ -12,6 +12,83 @@ JustATuner is a free cross-platform desktop tuner for musicians by [Matt Stohrer
 [ssc]: https://github.com/stohrermusic/Stohrer-Sax-Shop-Companion
 [jat]: https://github.com/stohrermusic/justatone
 
+## Traps, each paid for once — do not pay twice
+
+One dated bullet per expensive lesson, phrased as the mechanism, with the gate that now protects it. Newest first.
+
+The entries of 2026-12-28 come from one audit: the whole program driven by hand and by probes, every fault reproduced before it was fixed.
+
+- **2026-12-28 — A button that sets its own colour needs `ui_dialogs.color_button`, not `tk.Button`.** Aqua draws a `tk.Button` itself and ignores its `bg` but not its `fg`, so the drone tab's cream-on-dark buttons were pale text on white on every Mac (seen in the `mac-tour` pictures since 2026-11-25). `color_button` gives a `LabelButton` on macOS (a label, whose `bg` is honoured, with press, release outside, disabled, Tab and the space bar) and the same `tk.Button` as before elsewhere. A plain dialog button without colours stays a `tk.Button`: it follows the Mac's light and dark by itself. Gated in `test_drone_tab`, which builds the Mac's buttons on every platform and walks the tab, the recording dialog and the user guide for a coloured `tk.Button` (the old code fails it). What the check cannot see is the Mac's own drawing: look at `mac-tour` (right in the pictures from d6d96b1, light and dark).
+- **2026-12-28 — The voices of a just chord share partials, and a shared one listed twice is cancelled twice.** The third harmonic of the root is the second of the fifth. In every rich chord the drone read as a played note over speakers, because the prediction subtracted the shared partials from the microphone twice. `_merge_partials` gives each one oscillator with the amplitudes added; the sound is the same, since every phase starts from zero. Merge by `math.isclose`, never by a rounded key: my first version keyed on `round(f, 3)`, and one partial of a major seventh on C4 lands on the rounding boundary, so that chord still read itself in 32 frames of 32. For the same reason whether a chord is known is asked of the engine (`chord_known`), which builds the partials with the code that sounds them. Gated in `test_drone_cancel` (all eleven chords, and every chord on every root and octave known once heard; old code: 12 checks fail).
+- **2026-12-28 — A learned level is only right at the volume it was learned at, and tracking that pauses while a pitch is read cannot get out of its own false reading.** After a volume change the leftover drone read as a note, the note paused the tracking, and it stayed wrong for as long as anyone watched. `_bleed_volume_changed` scales what was learned. The room table had the same fault across chords: it stored amplitude as heard, but a three-voice chord sends each partial out weaker than one voice does. Entries are now per unit of synth output. Gated in `test_drone_cancel` (volume up, down, to 0 and back; major to root, rich to sine).
+- **2026-12-28 — The loudest wheel is not always the note.** Below about A2 neighbouring notes are closer than one FFT bin (10.77 Hz), so two or three wheels read the same peak at the same strength and the tie went to whichever came first: an in-tune F2 read "E2 +100". The readout now names the note nearest to the frequency measured on the loudest wheel (`TunerResult.note_pc`). The audit's own proposal, the loud wheel with the smallest error, was tried and rejected: it names the fifth or the third of a note with strong harmonics. Limit: a tone whose third harmonic is nearly as loud as the note is still misnamed in places below A2 (4 of 208 readings, 34 before). Gated in `test_tuner_engine` (five tones, A1–C6, four offsets) and `test_tuner_canvas` (the readout itself; old code: F2, A2 and D2 wrong).
+- **2026-12-28 — A stream that dies is not a stream that will never come back.** The tuner showed its error and waited for a click; a chosen microphone that would not open was retried alone, on both tabs, with a working default beside it. Now: the chosen device, then the default with the reason on screen (`input_note` on the drone tab), and the tuner tries again every 3 s (`MIC_RETRY_MS`) until it starts or the tab is left. Gated in `test_audio_utils`, `test_exerciser_engine`, `test_tuner_canvas`, `test_drone_tab`.
+- **2026-12-28 — Something learned once per session needs a way back when the session loses it.** A progression sounded its chords once at the start; when a stream reopened the engine forgot the room, and chords shorter than the 3.4 s listen were never heard again, so the readings stayed blank for good. The player now goes back to listening, counts in, and carries on from the chord it was on. That needs its own brake: `_attempt` allows one listen per chord, room (`room_number`) and sound, or a chord that cannot stay known would stop the music for ever. It also never waits for a listen that cannot end (no microphone, no output, volume 0: `listens_to_room`). Gated in `test_progression` (fake clock) and `test_drone_cancel` (the real engine in the simulated room).
+- **2026-12-28 — `DEFAULT_SETTINGS` fills in what is missing, not what is wrong.** A root note of null, a transposition of `[1]` or a colour of "blue" reached the widgets, and most of 26 such values stopped the app from starting; a damaged file was replaced by defaults at the next close without a word. `config._usable` checks every value's kind and range against the defaults, a damaged file is kept as `app_settings.damaged.json` and the app says so, and every save goes through `write_json` (temporary file, then rename), so a full disk leaves the old file whole. **A new numeric setting with limits goes into `SETTING_RANGES`, one whose default is None into `SETTING_TYPES`.** Gated in `test_config` (old code: 11 fail) and `test_progression`.
+- **2026-12-28 — Two sample rates, one wrong name.** The spectrum, waterfall and garden scaled the microphone's spectrum by `engine.sr`, the drone's output rate; it is `in_sr`. Nobody saw it because the two are equal until a microphone refuses 44.1 kHz. At 16 kHz a 440 Hz tone stood at 1150 Hz. Gated in `test_drone_tab`.
+- **2026-12-28 — An `after()` loop that re-arms itself on its last line ends at its first exception.** One error in the drone tab's analysis or picture stopped the readings until the tab was left. Both loops arm the next pass whatever happens, and report each distinct error once (`_report_loop_error`), not ten dialogs a second. Gated in `test_drone_tab`.
+- **2026-12-28 — `bind_all` hears a key as well as the widget that has the focus.** The space bar on a focused **Next** button moved two chords on; after picking a TRANSPOSE key the box kept the keyboard and the space bar did nothing; Escape while choosing a key became the key. Gated in `test_drone_tab` and `test_tour`.
+- **2026-12-28 — "Busy" has to be a state of the app, not of the dialog that started the work.** The latency test stopped both tabs, but a tab switch during it opened the microphone again, and closing the dialog and opening it anew ran two measurements at once. `_on_tab_changed` starts nothing while `_latency_busy`, and Run refuses. Gated in `test_tour` (old code: two at once).
+- **2026-12-28 — Audio-thread state is read once per block.** `_render_sample_voices` read the voice list and the playheads separately, and a voicing change between the two raised inside the callback. It takes a snapshot and drops a block's write-back if the voices changed meanwhile. An empty, silent, cut-short or non-finite WAV is now refused with the reason. Gated in `test_sample_pipeline` (old code: 8 fail).
+
+- **2026-11-28 — A laptop's built-in microphone removes held notes, and from inside the app that looks like the app going deaf.** Matt, on the Intel Smart Sound microphone array (the saved USB microphone was unplugged, so the app fell back to it): "seems like the visualizer only responds for a second or two of a held note". Every visualizer mode draws the raw input and goes blank under a peak of 0.001; nothing in the app changes over the length of a note. Measured on that microphone with nothing played: a floor of −96.7 dBFS with 46–73 % of samples exactly zero; in 93 ms blocks, 121 of the 170 without a sound peaked at 4 steps of 16-bit audio or less. A room never reads that low: it is the driver's noise suppression, which lets a note's start through and then takes a steady tone for background. The existing "no signal" state never fired because the floor is not all zeros. The app cannot switch it off (Windows can hand over the unprocessed microphone; the sound library does not offer it, though the setting exists in the PortAudio struct underneath; not tried). `audio_utils.GatedInputDetector`, fed each input block's peak by both engines, reports once sound has been heard and the input has spent 2 s at or under that floor inside the last 30 s of audio; the MIC lamp turns amber with "filtered input" on both tabs and the user guide says what to do. On the real microphone it reported within 4 s. Gated in `test_audio_utils` (the detector on the measured levels, a real room's and a noisy room's; both engines on generated blocks; old code: 8 fail), `test_drone_tab` and `test_tuner_canvas` (the lamp; 2 each). Not measured: a held note itself fading through that microphone (the detector reads the floor between sounds, not the fade), and whether a very quiet recording chain (floor under −76 dBFS peak) would be flagged wrongly; none was at hand.
+
+- **2026-11-28 — "The system default output" is whatever the OS says at the moment the stream opens, and a USB microphone with a headphone jack is a playback device.** Matt, driving the build that was about to be released as 1.2.0: "I cant get any soud to come out on the drone". The synth was fine (peak 0.17 in the output callback at his volume). Windows' audio log and `app.log` gave the order: 09:27:20 two devices arrive (the AT2020USB-X's microphone and its "Headphones (AT2020USB-X)"), 09:28:01 the drone's output opens on "default", 09:28:57 two devices leave. Not measured: that Windows made the microphone's jack the default when it arrived (its usual behaviour). Measured afterwards: no audio session for the app on any playback device. That was the second fault: the microphone has had a health check since v1.1.3 and the output had none, so an output whose device went away stayed dead until the tab was left and entered again. Now the playback device is a choice (**Exerciser Options > Output > Output Device**, saved by name), a line under the DRONE status says which device is in use or why there is no sound, and `_check_output_health` reopens a dead output. Gated in `test_exerciser_engine` on a stand-in sound library (old code: 9 checks fail), `test_config` (10) and `test_drone_tab` (the tab's line and menu). Not proved: that a real unplug stops the output callback, which is what the reopen is triggered by; the stand-in stops it by hand. The first CI run (38a7f56) failed one of the new checks on Windows only: that runner has no playback device, so the tab truthfully read "No sound output" where the check expected "Output: system default" (the Mac and Linux runners have one). The GUI suites open the real output; a check about the output starts from a stand-in, and the suite prints which kind of machine it ran on. Two things to carry: a status that says "Playing" proves only that samples were handed over, so say where they went; and a pure-math test engine with `running = True` must stub **both** stream openers, because `get_pitch()` now looks after the output as well (the 2026-10-07 entry below, second half).
+
+- **2026-11-25 — A Tk window cannot be kept from showing, or from taking the focus, on the desktop it is created on; and Python's `subprocess.STARTUPINFO` ignores an `lpDesktop` attribute.** Every GUI suite put windows on the screen of whoever was using the PC, so for a whole afternoon they were not run here at all (Matt: "whatever testing you need to do see if you can do it offscreen"). Measured: a suite started by the runner was on desktop "Default", and so was one started with `lpDesktop` set. `tools/hidden_desktop.py` (SSC's, 2026-11-11) makes a desktop with `CreateDesktopW` and starts the run on it with `CreateProcessW` through ctypes, inside a job object; `tools/run_tests.py` re-runs itself there on Windows outside CI, says where on its first line, and `--visible` keeps it here. Fourteen suites pass there in 128 s; the GPU renders (Intel UHD, 60.1 fps median on the 60 setting) and the screen size read is the same. What does not work there: the screen cannot be grabbed, so the GPU stripe-direction check from screen pixels leaves itself out, and that needs `python tools/run_tests.py tuner_canvas --visible`. Because one line per suite hid that, the runner now repeats every "SKIP" line of a passing suite in its summary. A native dialog nobody stubbed would hang there unseen until the 600 s timeout. Gated in `test_hidden_desktop` from where a real Tk window ends up, not from what was asked for (old runner: the suite is on "Default", 2 checks fail).
+- **2026-11-25 — A suite that skips itself exits 0, and the runner called that "ok".** The first CI run of the day's work had a Linux runner whose sound server did not answer ("PulseAudio_Initialize: Can't connect to server"): the app now survives that, so every GUI suite printed "Skipping: audio libraries not installed" and was counted as passed, and the two failures that did show were tests assuming audio. `tools/run_tests.py` marks such a suite `skip` and prints how many "skipped themselves and tested nothing"; the workflow has SSC's best-effort **Sound server (Linux)** step in both Linux jobs (its first run said "no pactl on this runner": the `ubuntu-latest` image has no sound server at all, so the test job's step installs one first; on the next run, 223c035, the server answered and all four GUI suites ran on Linux, none skipped); `TunerEngine.start()` no longer needs sounddevice for the synthetic source (numpy only), gated in `test_tuner_engine`'s child interpreter; `test_audio_latency` expects the real reason when there is one.
+- **2026-11-25 — An app with no window on screen does not get fine timers, so a pacing check must run in a visible window.** The bare paced loop in `test_tuner_canvas` ran in a withdrawn root: the Mac runner gave it a median frame of 64.0 fps while the tuner tab itself, visible on the same runner, held 60 (App Nap); this PC failed it 3 runs of 3 one afternoon after passing all morning (Windows 11 does not promise a hidden process its timer resolution; which condition flipped was not established). The check now opens a small window, and with it passed on the Mac runner (CI on 1870a02). Re-run on this PC the same evening on the tests' private desktop: passed 3 runs of 3, so a shown window on a desktop nobody is looking at still gets its timers; a withdrawn one may not. **Corrected the same day: "passed on the Mac runner" held for two pushes.** On the third (CI on 38d3512, same code, same runner image) the bare loop read a median 47.2 fps with a worst frame of 76 ms; SSC measured 54.9–60.8 on that runner type. Why that runner was slow was not established. What is established: timers on a Mac are fine without help, so the loop this replaced would read about 50 there, inside the runner's own spread, and the check cannot tell old from new on macOS. It is printed there, not judged; the 1 ms tick it proves is judged on Windows (58.7–59.2 fps here, timers 0.1 ms late at the median). The check now prints its numbers on every run, pass or fail: it had left no record of what the Mac read on the runs it passed. **Corrected 2026-11-26: printed, and still not seen.** On the Mac that suite runs only through `tools/run_tests.py`, which shows one line for a passing suite, so CI on 308c4b6 left no Mac number either (the build jobs run the suite directly: 58.8 fps on Windows, 58.4 on Linux). The runner now repeats a passing suite's "INFO" lines after its totals, as it does its "SKIP" lines; gated in `test_hidden_desktop` on every platform (old runner: 1 check fails). With that, CI on 5b49233 is the first record of what the Mac runner reads: the bare loop a median 64.1 fps, worst frame 64 ms, its timers 9.2 ms late at the median and 47 ms at worst, in a shown window; on the Windows and Linux runners in the same run the timers were 0.0–0.1 ms late and the loop read 58.8 and 58.5. So "timers on a Mac are fine without help" above is not established for that runner: it is a shared virtual machine whose timers were coarse in that run, and a real Mac's have not been measured by anyone. The decision stands on the numbers: the same code on the same image has read 47.2, about 60 and 64.1, so the check cannot be judged there. The same run showed the other half: the canvas tab's own rate cannot be a pass/fail. It read a median 35.9 fps with Tk busy only 8.5 ms a frame, because Aqua draws outside Tk's idle work, so "judge only when Tk is busy under 85 % of the period" let through a loop that was redraw-bound. The canvas rate is printed (`INFO`), the GPU tab's is judged, and the pacing is gated by the `FramePacer` checks.
+- **2026-11-25 — Aqua's notebook adds 54 px round its pane, Windows 4.** `test_layout` allowed the minimum width 40 px over the widest tab and failed on the Mac runner, where the minimum itself was right (nothing cut off at it). The check compares with the notebook's own request. A layout tolerance measured on one platform is that platform's number.
+
+- **2026-11-25 — A gate that samples only where the fix is exact proves the fix exact.** The 2026-10-06 decaying-note check tried offsets within 0.01 bin of a bin centre, which is where the one-neighbour Hann form is at its worst and the two-neighbour form at its best, and the ledger said the new form "reads the decaying note within 0.002 bin". The SSC session swept the whole bin and found otherwise; reproduced here: both forms have the same worst error on a decaying note (20 ms decay: 0.105 and 0.107 bin; 100 ms: 0.006 and 0.007; 300 ms: 0.0008 and 0.0009) and the same 0.21-bin jump, at the bin centre for the one-neighbour form and half way between bins for the two-neighbour one (SSC's note called the new form continuous; it is only continuous across the centre). Through the tuner on struck notes C2–C6, reading only frames inside the decay, the two-neighbour form was no better: at a 300 ms decay its median worst error was 4.3 c against 3.3 c, and it had the smaller error on 14 notes of 49 against 33; at a 1 s decay they tie. SSC kept the one-neighbour form (its Analyzer's vibrato readings got worse with the other). Decided the same day (Matt: "Yes, match SSC"): `audio_utils.hann_peak_freq` is back on the one-neighbour form, identical to SSC's over 20,000 random spectra, so the two apps share one estimator; every accuracy gate passes unchanged. The gate sweeps every offset in a bin with the measured bounds, and `test_audio_utils` pins which form it is. Sweep the whole domain before calling an estimator exact.
+
+- **2026-11-25 — `pack` hands out space in packing order; what is packed last is what gets squeezed.** The drone tab was packed top to bottom as it reads, with a scope of a fixed 380 px near the top, so on a short window the last rows (root buttons, the DRONE and MIC lines) lost 9–17 px while the picture stayed whole: on a 1920×1080 laptop at 150 % (about 1280×621 maximised) and a 1366×768 one (about 1366×669). Fixed-size parts are now packed first (`side="bottom"` for the control panel and the drone and progression rows) and the scope panel last; `_fit_scope` sizes the scope to its panel between `SCOPE_MIN_SIZE` (240) and `SCOPE_MAX_SIZE` (380), and `RoundScope.set_size` redraws the bezel. Measured: scope 288 px at 1280×621, 336 at 1366×669, 380 from about 715 px of height. Gated in `test_layout` (a walk of every widget for anything sticking out of its parent or given less than it asks for) and `test_drone_tab` (all six modes keep drawing inside a resized scope).
+- **2026-11-25 — grid's `uniform` makes columns equal, so the widest one overflows while a narrow one has room.** The tuner's control bar was three `uniform` thirds; its groups ask for 346, 157 and 258 px, so the left one stuck out below about 1070 px of window (34 px at the old 960 minimum) with 190 px spare in the middle (Matt: "when run in a smaller window, controls get cut off"). The two sides are `uniform`, which is what keeps the pilot centred, and the middle takes its own width: fits from about 890 px. Gated in `test_layout` (nothing cut off; the pilot within 2 px of the bar's centre at every width).
+- **2026-11-25 — The window's minimum size was a constant (960×620) under what either tab needed.** It is measured at startup: `JustATunerApp._set_minimum_size` takes the notebook's own request, less the scope's spare height (`ExerciserView.min_size`), capped to the screen: 937×599 here. This also answers the 2026-10-06 entry below (the drone status row cut off on Aqua at about 975×650): in the `mac-tour` pictures from 223c035, at 984×649, the root buttons, TRANSPOSE, DRONE and MIC rows are all whole and the tuner bar is complete. Those pictures also show something older and unrelated: Aqua ignores the drone tab's button colours, so the unselected root, octave and transport buttons are white with pale text, hard to read (fixed 2026-12-28, see that entry). Open, older than this and at every window size: the PROG line is a fixed 34 characters and its idle text needs 37 ("…(4 chords, ba").
+
+- **2026-11-25 — "Lit" is not "has a partial": the ring threshold is the whole spectrum's median, and a room's low end sits far above it** (16× and 24× in two captures of this room). Under an A4 the rings A1, A2 and A3, where the note has nothing, cleared the threshold in 77–97 % of frames and were steered by rumble, reading anywhere within ±300 c: the inner rings wandered both ways and the disc "did not seem solid" (Matt). A ring now follows its own pitch only for a real peak of its own: within 50 c of the ring's note, 12 dB over the bins 3 away (just outside a Hann lobe), and for 0.1 s without a break (`RING_OWN_*` in `tuner/engine.py`); anything else turns with its wheel. The first two tests were set from 106,650 lit ring-frames (0.46 % of rings with no partial still tracked, 94 % of a steady note's real partials kept); the hold removes the single-frame chance passes. A partial that is not an exact multiple still drifts on its own ring (+4.00 and +9.00 c read back). Gated in `test_tuner_engine` on a room harsher than the measured one (old code: the three low rings go left in half the frames).
+- **2026-11-25 — On Windows a Tk `after()` is rounded up to the system timer tick, 15.6 ms by default, and the frame loop added its wait after the work.** 4 ms of work + `after(16)` was 31 ms: 32 fps on the 60 setting and 63 on the 120 setting (which is why SSC, saved at 120, looked twice as fast as this app at 60, with the same loop). At 32 fps the fine outer rings step more than half a stripe per frame from about 8 c off and appear to run backwards. `tuner.view.fine_timer` holds a 1 ms tick (`timeBeginPeriod`) only while the tuner runs, and `FramePacer` paces frames on a clock: 59.7–60.0 fps at 60, 120 at 120, measured. The 1 ms tick alone gave 40 fps; both parts are needed. Gated in `test_tuner_canvas` (old code: median frame 31.9 fps), judged on the median frame and only where a frame keeps Tk busy under 85 % of the period.
+- **2026-11-25 — A short `after()` armed at the end of a frame comes due before Tk's idle work, and the redraws are idle work.** The first paced loop armed the next frame with the 1 ms floor from inside the frame; on the canvas path, whose redraw is long, frames started before the last one had been drawn. The next frame is armed from an `after_idle` callback (`_tuner_arm_next_frame`), which also puts the redraw time inside the pacing. Gated by the starvation assertion in `test_tuner_canvas`'s loop timer (it caught this).
+
+- **2026-11-25 — The two strobe renderers turned their discs opposite ways, and a window at the bottom of a disc reverses the travel.** The shader's angle counts clockwise from the top and it draws `angle - phase`; the canvas counts counter-clockwise and drew `base + phase`. Measured from screen pixels: +3° of phase turned the GPU picture +3.1° clockwise and the canvas one −3.1°. So for a sharp note the GPU's bottom row (the seven naturals) travelled left (Matt saw it in SSC, 2026-11-12) and the canvas's *top* row did (nobody had watched a canvas, which is every Mac). SSC's fix negates the bottom row before both renderers, which rights the GPU and leaves the canvas backwards in all twelve windows; ported as written it would have done the same here. `StrobeWheel.update` now turns clockwise like the shader, and `tuner.view.window_phases` turns the bottom row's discs the other way, before either renderer. The rule is the picture's: a sharp note's stripes travel right in every window. Gated in `test_tuner_canvas` from the canvas items' own coordinates and from screen pixels of the live GPU surface (old code: canvas fails on C♯ D♯ F♯ G♯ A♯, GPU on C D E F G A B); the engine's sign is pinned in `test_tuner_engine`.
+- **2026-11-25 — `import sounddevice` starts PortAudio, and a sound system that will not start raises `sounddevice.PortAudioError` there: not an `ImportError`, not an `OSError`.** Both engines and `audio_latency` caught only those, `main.py` imports all three, so the app ended at launch (SSC's Linux CI runner, 2026-11-12; reproduced here with a stand-in). `audio_utils.import_sounddevice()` is the one import: any failure is "no audio", and the reason is kept in `sounddevice_error()` because the engines are imported before `setup_logging()`; `JustATunerApp` logs it and both tabs show it. Gated in `test_audio_utils` (three modules in a child interpreter) and `test_tuner_canvas` (the app builds, both tabs say why).
+- **2026-11-25 — PortAudio lists devices once, when it is initialised.** A microphone plugged in after launch was never offered, and the drone tab's **Refresh Devices** re-read the same stale list. `config.rescan_input_devices()` terminates and re-initialises PortAudio; every stream must be closed first and every index may move afterwards, so `JustATunerApp._rescan_audio_devices` stops both tabs round it (never during a latency measurement or a recording) and each tab comes back on the saved device by name (`ExerciserView.start` now resolves by name every time, as the tuner did). Tuner Settings rescans when it opens (not on Linux, which shows no picker); the drone tab on Refresh Devices, because a rescan there stops the drone and costs the 3 s room listen. Tests stub the rescan: no suite re-initialises the real PortAudio. Gated in `test_config`, `test_tour`, `test_drone_tab`.
+- **2026-11-25 — A `tk.DoubleVar` given a non-number does not raise where you would catch it: the `Scale` bound to it writes its own bottom end into the variable.** `"reference_pitch": "abc"` in a hand-edited settings file gave a tuner at A = 420, 80 c flat, with nothing said (in SSC the same value stopped the tab building). `audio_utils.pitch_or_default` at the one place settings reach the variable; the two `get()` guards also catch `TclError`. Gated in `test_tuner_canvas` and `test_audio_utils`.
+- **2026-11-25 — A frozen Linux binary needs the C library of the runner it was built on, or newer.** `ubuntu-latest` moved to 26.04 and SSC's 3.0 stopped starting on older systems ("GLIBC_2.42 not found", a user, 2026-11-19); `--selftest` cannot see it, since it runs where it was built. The build job's Linux entry is pinned to `ubuntu-24.04` and its first step fails the job above glibc 2.39. The test job stays on `ubuntu-latest`. Proved only by the Linux build job itself.
+- **2026-11-25 — `event_generate("<KeyPress-…>")` goes to the window that holds the keyboard focus.** `test_drone_tab`'s space-key checks failed 2 runs of 2 when the suite ran straight after `test_tour` (the new window had not been given the focus) and passed 3 of 3 with `focus_force()` first. A GUI suite that generates keys takes the focus first.
+
+- **2026-10-07 — A `Progression` built from a preset's `steps` shared the preset's `Step` objects**, so editing a length on the copy edited the preset for the rest of the process (the tour did it; the editor then showed "C:0.6 | F:0.6…" as the I–IV–V–I preset). `Progression.__init__` copies its steps. Gated in `test_tour` (the editor shows the preset's own chords after the tour's progression ran).
+- **2026-10-07 — The projection's phase is demodulated; do not add an absolute-phase term to it.** `c = Σ x·w·e^{−iωt}` is constant in time for a steady partial, so the room table stores `angle(c) + 2πf·epoch/sr` and derives `psi − 2πf·epoch/sr`. My first formulas added `2πf·(t − t_ref)`, which with that run's timing was exactly 771.5 cycles: odd partials 180° off, even ones exact, which looked like a half-period shift until measured partial by partial. Gated in `test_drone_cancel` ("back to C from the room").
+
+- **2026-10-07 — An `AudioEngine` with `running = True` and no stubbed opener opens the REAL microphone from `get_pitch()`'s health check**, and a suite that builds a dozen engines that way leaves a dozen never-closed PortAudio streams, which segfaulted the interpreter (exit 139) on garbage collection. Every engine built in a test stubs `_start_input_stream` / `_start_output_stream` (or uses `synthetic_hz`). The "input stream open" log line during a pure-math suite is the tell.
+- **2026-10-07 — Drone-bleed cancellation needs the mic/speaker clock difference, and phases cannot be saved across sessions.** Measured here: the Intel mic and Realtek speakers differ by 2.6 ppm (0.12 deg/s drift at the fundamental, 0.74 at the sixth partial); a device that does both (Stereo Mix, a Scarlett) is 0 ppm. The two streams start at unrelated moments, so each partial's phase at the mic is new every time the streams open (every tab switch): a "saved room" could keep amplitudes only and would still need the listen, so there is no saved room. The engine listens for 3 s after a 0.4 s settle, fits gain and drift per partial, predicts forward, and tracks only while no pitch is detected (a held unison is never learned away). Gated by `test_drone_cancel` on a simulated room with delay, echo, noise and 50 ppm drift; verified on real streams through the loopback (0 of 96 frames read the drone as a note).
+
+- **2026-10-06 — The one-neighbour Hann form d = (2a−1)/(a+1) is exact on a steady lobe but biased on a lobe broadened evenly on both sides**, which is what a note decaying during the frame produces: a 20 ms decay on bin 40 read +0.105 bin (4.5 c at A4, 18 c at A2), so a plucked or struck note flicked the strobe. The two-neighbour form d = 2(R−L)/(L+2P+R) reduces to d on a clean lobe and reads the decaying note within 0.002 bin. Found by `test_audio_utils`; gated by the decaying-note check in `test_tuner_engine`. SSC's `hann_peak_freq` still has the one-neighbour form. **Corrected 2026-11-25: this overstated it; see the entry of that date.**
+- **2026-10-06 — The stdlib `wave` module refuses IEEE-float WAVs ("unknown format: 3"), so a "probe the first 1024 samples as float32" guess in the reader only ever fired on int32 files.** Any int32 file that starts quietly (leading silence) decoded its tone as float bit patterns: NaN and 1e38 into the drone, which `np.clip` passes through. 4-byte PCM is int32; real float files go through `_read_float_wav`. Gated in `test_sample_pipeline`.
+- **2026-10-06 — A loop crossfade must be a whole number of periods, and so must the sample; equal-power curves are wrong for correlated signals.** `4 * int(sr/f)` truncated 200.45 to 200 samples (seam 2.8× a normal step), and cos/sin equal-power curves on a steady tone's in-phase head and tail swelled or dipped the level by +3/−4 dB once per loop depending on the sample length, which also pushed a 0.95-normalised recording past full scale. Period-aligned trim plus a period-aligned linear fade: seam 0.026 vs p99 step 0.031, level within ±1.5 dB. Gated in `test_sample_pipeline`.
+- **2026-10-06 — YIN's `tau_max = int(sr / fmin)` stops two lags short of fmin's own period**, so a tone at exactly fmin is undetectable: an A1 (55 Hz) sample fell back to 440 and played three octaves off; C2 was missed at a 16 kHz input rate. Now `ceil(sr/fmin) + 2`. Gated in `test_sample_pipeline` and `test_exerciser_engine`.
+- **2026-10-06 — `UnicodeDecodeError` is a `ValueError`, not an `OSError` or `JSONDecodeError`**, and it is raised inside `fp.read()` before the JSON parser. `load_settings` caught only the latter two, so a settings file with bytes that aren't UTF-8 stopped the app launching (settings load on the first line of `JustATunerApp.__init__`). Catch `ValueError`. Gated in `test_config`.
+- **2026-10-06 — A spectral notch (±4 Hz round every partial, rectangular window) cannot hide the drone itself**: with speakers the drone read as a played unison at confidence 0.97 through its own notch's leakage, a just third over the bleeding drone read −12 c and a fifth −5.5 c; with headphones the notch biased a unison by about +1 c. Wider and Hann-windowed notches were measured and rejected (30–80 c unison bias); no notch loses the third under bleed entirely. Replaced on 2026-10-07 by the per-partial subtraction above for sine/rich drones (the notch survives only for WAV-sample drones). Also: measure with phase-continuous signals — pushing identical 4096-sample blocks puts a phase jump mid-buffer and produced a false +10 c "bias" first.
+
+- **2026-10-06 — Aqua ignores a `tk.Button`'s `bg`**, so the Tuner Settings colour swatches were blank white buttons on the Mac (first `mac-tour` shots). Swatches are now small `tk.Canvas` widgets with a `<Button-1>` binding; canvas and label backgrounds do render on Aqua.
+- **2026-10-06 — Windows' software rasterizer (WARP, "Microsoft Basic Render Driver") reports `device_type == IntegratedGpu` under Dx12**, not `Cpu` (seen on the CI runner's log). The software-adapter check matches it by name as well; llvmpipe on Linux does report `Cpu`.
+- **2026-10-06 — The macOS runner's screen is about 1024×768; the WM clamps a larger `geometry()` request.** The tour now sizes its window to the screen and writes the window, screen and requested-content sizes into `tour-done.txt`. What that showed (open, not fixed): at ~975×650 the drone tab's bottom status row (the MIC lamp) is clipped on a Mac — the app's `minsize(960, 620)` is below what the drone tab needs on Aqua. A design call for Matt before changing the layout or the minsize.
+
+- **2026-10-06 — A `tk.StringVar` that only a widget references is garbage-collected, and tkinter unsets the Tcl variable when it goes.** The Tuner Settings combobox stored just the variable *name*; the Python `StringVar` was a local of `_tuner_open_settings`, collected on return, and the Input Device box showed blank (tour screenshot). Keep the var on the dialog (`dlg._mic_var`). Any `textvariable` built inside a function needs an owner that outlives the function.
+- **2026-10-06 — A positionless `Toplevel` lands at the screen's top-left, not over the app.** Settings and latency dialogs now set their geometry relative to the root. Seen in the tour, where both covered the wrong window.
+- **2026-10-06 — Tk reports logical pixels; a screen grab is physical.** The Python process is not DPI-aware, so on this 250 % laptop `winfo_rootx()` is 2.5× short of the pixel the grab needs, and the first tour pictures were a corner of the browser behind the app. `run_tour()` scales the crop by the grab's width over `winfo_screenwidth()`. Also: a window opened from a background process is not raised; the tour raises it (topmost set then *cleared* — left on, it covered the non-transient user-guide window in its own shot).
+- **2026-10-06 — ttk QUEUES `<<NotebookTabChanged>>` for the initial `select()`; it fires on the next event-loop pass, whenever the binding was made.** So "bind after select" does not stop it, and the old bind-then-select-then-call-manually started the engine twice. `_on_tab_changed` ignores an event for the tab that is already active (`_active_tab_id`); `JustATunerApp(autostart=False)` therefore really starts nothing. Gated by `test_tuner_canvas` (the no-mic pass would see a live stream otherwise).
+- **2026-10-06 — Constructing the wgpu surface on a frame that is not yet viewable fails `Surface::configure` with "Invalid surface".** The tour's un-maximize + `geometry()` delivered a `<Configure>` before the toplevel was shown. `_tuner_build_wheels_gpu` returns while `winfo_viewable()` is false and the animate loop retries each frame.
+- **2026-10-06 — A Rust panic reaches Python as `pyo3_runtime.PanicException`, a `BaseException`; `except Exception` lets it into Tk's callback.** Measured: `isinstance(e, Exception)` is False. Every surface call in `tuner/view.py` catches `BaseException` (re-raising `KeyboardInterrupt`/`SystemExit`) and goes through one `_tuner_gpu_fallback(reason)`; a single bad `render()` is a dropped frame, `GPU_RENDER_FAIL_LIMIT` (30) in a row switch to the canvas; never retry the GPU on the same frame, a failed configure leaves the surface dead. Gated by `test_gpu_tuner` section 4.
+- **2026-10-06 — `Limits::downlevel_defaults()` caps textures at 2048 px; a 1400 px frame at 150 % is already past it and `Surface::configure` panics.** Measured on this PC with the old crate: 3500×1500 panicked ("maximum extent for either dimension is 2048"). Now `downlevel_defaults().using_resolution(adapter.limits())` plus `clamp_surface()` on every configure. Gated by `test_gpu_tuner` section 3.
+- **2026-10-06 — `PresentMode::Fifo` blocks `render()` on the Tk thread until vsync: 16.67 ms/frame measured.** Mailbox where the surface offers it: 0.16 ms/frame on Intel UHD / Dx12. A software rasterizer (`device_type == "Cpu"`) counts as no GPU and takes the canvas path.
+- **2026-10-06 — `canvas.delete("all")` in the wheel rebuild wiped the "Audio error" text, so a user with no microphone saw dark wheels and no explanation after the first resize.** `_tuner_error_state` is kept and redrawn at the end of every rebuild, cleared on a successful start. Gated by `test_tuner_canvas` pass 0 (2 checks fail on the old rebuild).
+- **2026-10-06 — A `root.update()` loop livelocks when a frame outlasts its `after()` interval** (SSC measured a 25 s stall in `canvas.coords`): `update()` keeps servicing the already-due reschedule and never returns. GUI suites drive frames with `root.after(ms, root.quit); root.mainloop()`, and wait for the engine's `_synth_pos` to pass ~20×1024 before reading labels (the readout is per frame, not damped).
+- **2026-10-06 — `defaults write -g AppleInterfaceStyle Dark` does not change a running login session** (SSC's first dark tour came back light). The CI dark tour also runs the `osascript` appearance switch and the app forces its own windows with `--appearance dark`; `tour-done.txt` records each shot's measured mean brightness, and since this app is dark by design the dialog stops are the ones to compare.
+- **2026-10-06 — A parabola through three linear magnitudes is the wrong shape for a Hann main lobe: up to 0.05 bin off, which on 10.77 Hz bins is 0.54 Hz, 17 c at A1.** Measured on the old engine: in-tune A1–A6 read up to +15.3 c (B1), A2 −7.8 c, A4 +1.3 c, so the strobe turned on a dead-on note. `audio_utils.hann_peak_freq` climbs ≤2 bins to the lobe top and reads d = (2a−1)/(a+1) from the larger-neighbour ratio: pure sine A1–A6 worst 0.13 c; with a −6 dB second harmonic 0.72 c at A1 (the harmonic is 5 bins up and its sidelobe lands on the fundamental's neighbours) and under 0.3 c from C2. Rejected, measured in SSC: 4× zero-padded FFT, same accuracy, 4× cost. Gated by `test_tuner_engine` (7 of 14 accuracy checks fail on the old code).
+- **2026-10-06 — One combined `try: import numpy; import sounddevice` set `np = None` whenever sounddevice was missing**, taking every pure-math path down with it. Imported separately now; `AUDIO_AVAILABLE = np is not None and sd is not None`. Gated by the child-interpreter probe in `test_tuner_engine`.
+- **2026-10-06 — `os._exit` skips Python's buffer flush**, so the selftest verdict is written with `os.write(1, …)` (guarded: a windowed .exe may have no fd 1).
+
 ## Running the Application
 
 ```bash
@@ -24,53 +101,56 @@ python main.py
 
 Dependencies: `numpy`, `sounddevice`, `pillow`, `pyinstaller` (for building). The GUI uses Python's built-in `tkinter`. Requires Python 3.11+.
 
-There is no test suite yet. The app is verified by running it with a microphone and a pair of headphones.
-
-## Building Executables
+## Tests
 
 ```bash
-# Build for current platform (Win/Linux: single binary, macOS: .app bundle)
-python build.py
-
-# Clean and rebuild
-python build.py --clean
+python tools/run_tests.py              # every tools/test_*.py, PASS/FAIL per suite
+python tools/run_tests.py engine       # suites whose name contains a word
+python tools/run_tests.py --skip gpu --allow-missing sounddevice
+python tools/run_tests.py --visible    # Windows: windows on this desktop (default: a private one, nothing shows)
+python tools/hidden_desktop.py python tools/test_layout.py   # one suite, or any command, off screen
+python tools/test_tuner_engine.py      # one suite directly
+python main.py --selftest              # SELFTEST OK / SELFTEST FAIL, exit 0/1
+python main.py --tour all --shots DIR [--appearance dark]   # screenshot every stop
 ```
 
-PyInstaller picks up the `tuner/`, `exerciser/`, and `audio_utils.py` packages via the import graph from `main.py` — no `--add-data` needed for source. Pillow's native libraries get bundled automatically (~5–10 MB).
-
-**GPU tuner renderer**: `build.py` adds `--hidden-import tuner_render` only when that extension is importable, so a *local* `python build.py` bundles the GPU renderer only if you've built and installed it first:
-
-```bash
-pip install maturin
-python -m maturin build --release --manifest-path tuner_renderer/Cargo.toml
-pip install --find-links tuner_renderer/target/wheels tuner_render
-```
-
-CI does this on the Windows and Linux runners (Rust via `dtolnay/rust-toolchain@stable`); the macOS runner skips it because macOS is canvas-only (see Per-Platform Constraints). Without the extension the build is canvas-only and `tuner/view.py` falls back at runtime — which is exactly how v1.0.0 silently shipped CPU-only.
-
-**macOS microphone permission**: on macOS the build runs `_patch_macos_plist()` after PyInstaller, injecting `NSMicrophoneUsageDescription` into `dist/JustATuner.app/Contents/Info.plist`. macOS *silently* denies mic access to any app that doesn't declare it — the tuner wheels never move and the drone analyzer sees no input — and PyInstaller doesn't add the key. This mirrors SSC's `build.py`; the SSC extraction originally dropped the step (restored on `beta`).
-
-The key alone is **not sufficient**: PyInstaller ad-hoc signs the bundle during build, and Info.plist is sealed into that signature. Patching the plist afterwards breaks the seal, and TCC refuses to show the permission prompt for an app whose signature doesn't validate — same silent-denial symptom, mic key present. v1.1.0 and v1.1.1 shipped this way. `_resign_macos_app()` therefore re-signs ad-hoc (`codesign --force --deep --sign -`) after the patch. Packaging matters too: CI zips the `.app` with `ditto -c -k --keepParent`, because `zip -r` follows the bundle's Frameworks↔Resources symlinks and stores them as duplicate files, breaking the resource seal on extraction. CI verifies all of it — `plutil -extract` for the key, `codesign --verify --deep --strict` on the built app, and again on an unzipped copy of the final artifact.
+The suites, the rules they follow, `--selftest` and `--tour`, and the smoke-test patterns are in **CLAUDE-testing.md**. Every engine built in a test stubs its stream openers or uses `synthetic_hz`; see the traps.
 
 ## Module Structure
 
 ```
 main.py                 → Tk root + two-tab Notebook + on_tab_changed engine
                           swap; exception hooks (sys.excepthook + Tk
-                          report_callback_exception → app.log + error dialog)
+                          report_callback_exception → app.log + error dialog);
+                          --selftest (_selftest) and --tour all (run_tour)
 config.py               → DEFAULT_SETTINGS, settings I/O, per-platform config
-                          dir, setup_logging() (rotating app.log),
-                          get_input_devices() + resolve/remember_input_device()
-audio_utils.py          → AudioRingBuffer + open_input_stream()/
-                          open_output_stream() sample-rate fallback helpers
-                          (shared by both audio engines)
+                          dir (JUSTATUNER_CONFIG_DIR overrides it for tests),
+                          setup_logging() (rotating app.log),
+                          _usable() (each stored value checked), write_json(),
+                          keep_damaged_copy(), load_problem,
+                          get_input_devices() + resolve/remember_input_device(),
+                          the same three for the drone's output device,
+                          rescan_input_devices() (PortAudio re-initialised)
+audio_utils.py          → AudioRingBuffer, hann_peak_freq() (Hann closed-form
+                          peak estimator), synthetic_tone() (test source),
+                          GatedInputDetector (a microphone its driver filters),
+                          open_input_stream()/open_output_stream() sample-rate
+                          fallback helpers (shared by both audio engines),
+                          import_sounddevice()/sounddevice_error() (the one
+                          sounddevice import), pitch_or_default()
+tools/run_tests.py      → runs every tools/test_*.py (see Tests); on Windows
+                          it first moves the run to a private desktop
+tools/hidden_desktop.py → the private Windows desktop the suites run on
+                          (from SSC); also a command: runs anything there
+tools/test_*.py         → fourteen suites; see CLAUDE-testing.md
 audio_latency.py        → Help > Test Audio Latency…: loopback round-trip
                           measurement (chirps out, cross-correlate mic);
                           pure numpy + sounddevice, dialog lives in main.py
 status_lamp.py          → StatusLamp canvas widget (green/amber/red/dark)
                           used for the MIC indicator on both tabs
 ui_dialogs.py           → add_tooltip()/Tooltip, ported from SSC (only the
-                          tooltip part); tuner settings dialog imports it
+                          tooltip part); tuner settings dialog imports it;
+                          color_button()/LabelButton (coloured buttons)
 user_guide.py           → Help > User Guide content + window
 build.py                → PyInstaller wrapper
 
@@ -89,8 +169,12 @@ exerciser/
   pitch.py              → YIN pitch detection (used by both the engine's
                           mic-pitch path AND the sample-pitch-detection path)
   widgets.py            → RoundScope (canvas-based round CRT widget)
+  progression.py        → Step / Progression, the chord notation, PRESETS,
+                          progressions.json, ProgressionPlayer (no tkinter)
+  progression_ui.py     → ProgressionDialog (Drone > Progression...)
   view.py               → ExerciserView (drone tab UI), RecordSampleDialog,
-                          all six visualizer mode draw methods
+                          all six visualizer mode draw methods, the
+                          progression transport (_prog_*)
 
 tuner_renderer/         → Rust/wgpu GPU strobe renderer (pyo3 extension,
                           built with maturin into the `tuner_render` module).
@@ -111,151 +195,33 @@ installer.iss           → Inno Setup script for Windows installer
 
 **Tab-aware audio**: only the active notebook tab's engine has an open sounddevice InputStream. `main.py`'s `_on_tab_changed` stops one and starts the other. Critical because the OS sometimes refuses two concurrent opens on the same input device on macOS.
 
-**Tab-specific menus**: each tab rebuilds the menubar when it becomes active. The exerciser contributes Drone / Exerciser Options menus; the tuner contributes a **Tuner** menu whose **Settings…** entry opens `_tuner_open_settings` (stripe/faceplate color, ring + overall brightness, octave boost, input-device picker, on-screen FPS toggle). Some tuner controls are also inline (sensitivity, reference pitch, transposition, waveform). The Tuner menu's wiring was missing until v1.1.x — the dialog existed but nothing opened it (an extraction gap) — and once wired, the dialog raised ImportError until v1.1.3 because neither `config.get_input_devices` nor `ui_dialogs.add_tooltip` (both imported inside `_tuner_open_settings`) had been extracted. Any smoke test of the tuner should actually open Tuner > Settings… — the imports are lazy, so `import tuner.view` succeeding proves nothing.
+**Tab-specific menus**: each tab rebuilds the menubar when it becomes active. The exerciser contributes the Drone menu (sound, voicing, sample, the progression entries) and Exerciser Options (input device, output device, Monitoring, visualizer); the tuner contributes a **Tuner** menu whose **Settings…** entry opens `_tuner_open_settings` (stripe/faceplate color, ring + overall brightness, octave boost, input-device picker, on-screen FPS toggle). Some tuner controls are also inline (sensitivity, reference pitch, transposition, waveform). The Tuner menu's wiring was missing until v1.1.x — the dialog existed but nothing opened it (an extraction gap) — and once wired, the dialog raised ImportError until v1.1.3 because neither `config.get_input_devices` nor `ui_dialogs.add_tooltip` (both imported inside `_tuner_open_settings`) had been extracted. Any smoke test of the tuner should actually open Tuner > Settings… — the imports are lazy, so `import tuner.view` succeeding proves nothing.
 
-**Settings persistence**: `config.load_settings()` does a two-level deep merge with `DEFAULT_SETTINGS` so old config files survive new keys being added. Save happens on app close in `JustATunerApp._on_close` via both views' `save_settings()` methods.
+**Settings persistence**: `config.load_settings()` does a two-level deep merge with `DEFAULT_SETTINGS` so old config files survive new keys being added. A value of the wrong kind or out of range is replaced by its default with a line in the log, and a damaged file is kept beside the new one (see the traps, 2026-12-28). Save happens on app close in `JustATunerApp._on_close` via both views' `save_settings()` methods.
 
 **Input device by name**: the persisted mic choice is `audio_input_device_name`; `audio_input_device` (the PortAudio index) is only a cache. PortAudio renumbers devices whenever USB/Bluetooth devices come and go, so both views call `config.resolve_input_device(settings)` at start (name match → prefix match → migrate a legacy index → system default) and `config.remember_input_device(settings, idx)` when the user picks one. Both tabs share the one saved device.
 
+**Output device by name** (2026-11-28): the drone's playback device is saved the same way, `audio_output_device_name` with `audio_output_device` as a cache, through `config.get_output_devices()` / `resolve_output_device()` / `remember_output_device()`. None is the system default. Only the drone tab has a picker: the tuner tab makes no sound in this app. See CLAUDE-drone.md.
+
+**Device rescan** (2026-11-25): PortAudio lists devices once, when it is initialised, so within a session the list is frozen. `config.rescan_input_devices()` re-initialises it, and only `JustATunerApp._rescan_audio_devices` calls it: both tabs stopped first, the one that was running started again after, refused while the latency test is measuring or a sample is recording. The views reach it through their `rescan_devices` attribute (set by `main.py`; a view without a host just re-reads the old list). The tuner asks when Tuner Settings opens (not on Linux, no picker there); the drone tab only on **Exerciser Options > Input > Refresh Devices**, because a rescan stops the drone and the room is listened to again.
+
 **Error logging**: `config.setup_logging()` writes a rotating `app.log` (500KB, 1 backup) to the config dir. `main.py` wires both `sys.excepthook` and Tk's `report_callback_exception` to `_handle_exception`, which logs the full traceback and shows a dialog pointing at **Help > Open Log File**. The shipped app is `--windowed`/`--noconsole`, so `print()` goes nowhere — use `logging` for anything diagnostic (the root logger is at WARNING, so log audio-device trouble at WARNING). Native crashes (e.g. in a GPU driver) bypass all of this; those need the OS crash report.
 
-**MIC lamp**: both tabs show a `StatusLamp` for the input stream, separate from the motor pilot (which only means "tuner running"). Tuner: to the right of the VU meter in the control bar's right column (`vu_frame` holds `vu_inner` = meter + readout, then `mic_col`; keep it beside the meter, not below — below made the whole control panel taller). Drone: in the status panel under DRONE. States, from `TunerView._tuner_update_mic_label` / `ExerciserView._update_mic_status`: **green** good input; **amber** + "no signal" when `engine.silent_seconds()` > `SILENT_WARN_S` (3 s of exact digital zeros while the stream is alive — the denied-macOS-permission / muted-input signature; a quiet room still has a noise floor); **amber** + "low quality input" when the rate is under `LOW_QUALITY_INPUT_HZ` (32 kHz, i.e. a Bluetooth hands-free link); **dark** when there is no mic input (stream closed or dead; the drone tab also prints the open error as text since it has nowhere else to say why). Texts are deliberately terse. Both updaters run on their existing frame timers and only touch widgets when the state changes.
+**MIC lamp**: both tabs show a `StatusLamp` for the input stream, separate from the motor pilot (which only means "tuner running"). Tuner: to the right of the VU meter in the control bar's right column (`vu_frame` holds `vu_inner` = meter + readout, then `mic_col`; keep it beside the meter, not below — below made the whole control panel taller). Drone: in the status panel under DRONE. States, from `TunerView._tuner_update_mic_label` / `ExerciserView._update_mic_status`: **green** good input; **amber** + "no signal" when `engine.silent_seconds()` > `SILENT_WARN_S` (3 s of exact digital zeros while the stream is alive — the denied-macOS-permission / muted-input signature; a quiet room still has a noise floor); **amber** + "filtered input" when `engine.input_filtered()` (2026-11-28: the microphone drops to digital near-silence between sounds, the mark of a driver's noise suppression, which also removes held notes; `audio_utils.GatedInputDetector`, see the traps); **amber** + "Input: system default (<name> would not open)" on the drone tab when the chosen microphone was refused; **amber** + "low quality input" when the rate is under `LOW_QUALITY_INPUT_HZ` (32 kHz, i.e. a Bluetooth hands-free link); **dark** when there is no mic input (stream closed or dead; the drone tab also prints the open error as text since it has nowhere else to say why). Texts are deliberately terse. Both updaters run on their existing frame timers and only touch widgets when the state changes.
 
-**Latency test**: `audio_latency.measure()` opens one full-duplex `sd.playrec` stream (shared clock for both directions, output device chosen on the *same host API* as the input or Windows raises "Illegal combination of I/O devices"), plays three Hann-windowed 500–3000 Hz chirps 0.7 s apart, cross-correlates each search window against the chirp, and reports the median lag when at least two readings agree within 15 ms. The driver's `stream.latency` is reported alongside as "buffering only". `main.py._open_latency_test` stops both engines for the run and restarts the active one via `_on_tab_changed` when the worker thread finishes, even if the dialog was closed. Laptop mics with driver-level echo cancellation (Intel Smart Sound on the dev machine) swallow the chirps; the failure message says so. Validated against the Realtek Stereo Mix loopback (90 ms, three agreeing readings) and a synthetic delayed-echo mock.
+**Latency test**: `audio_latency.measure()` opens one full-duplex `sd.playrec` stream (shared clock for both directions, output device chosen on the *same host API* as the input or Windows raises "Illegal combination of I/O devices"), plays three Hann-windowed 500–3000 Hz chirps 0.7 s apart, cross-correlates each search window against the chirp, and reports the median lag when at least two readings agree within 15 ms. The driver's `stream.latency` is reported alongside as "buffering only". `main.py._open_latency_test` stops both engines for the run and restarts the active one via `_on_tab_changed` when the worker thread finishes, even if the dialog was closed. Until then a tab switch starts nothing and a second Run is refused (`_latency_busy`). A pair of devices that will not open together is said in plain words; PortAudio's own text goes to the log. Laptop mics with driver-level echo cancellation (Intel Smart Sound on the dev machine) swallow the chirps; the failure message says so. Validated against the Realtek Stereo Mix loopback (90 ms, three agreeing readings) and a synthetic delayed-echo mock.
 
 **Sample rate is negotiated, never assumed**: both engines *prefer* 44.1 kHz but open through `audio_utils.open_input_stream()`/`open_output_stream()`, which retry at the device's `default_samplerate` when it refuses. Windows and PulseAudio resample transparently so the retry never fires there; CoreAudio does not, and a Bluetooth HFP mic (16/24 kHz) or an interface pinned to 48 kHz raises "Invalid sample rate". `TunerEngine.sample_rate`, `AudioEngine.in_sr` (mic) and `AudioEngine.sr` (drone output) hold the live rates and every bit of frequency math reads them — the `SAMPLE_RATE` constants are only the preference.
 
-## Audio Engines
-
-### Tuner engine (`tuner/engine.py`)
-
-12 chromatic pitch classes, each with seven concentric rings (one per octave). FFT-based pitch detection with per-pitch-class phase tracking — phase deviation drives the stroboscopic rotation effect. Magnitude normalization is gated: `max_mag` must exceed `threshold * 1.5` before normalizing to 0–1, otherwise all magnitudes are zeroed. This prevents sensitive mics from showing wheel activity on room noise.
-
-Audio stream health monitoring via `AudioRingBuffer.is_stale()` — if no new audio data arrives for ~1 second, the engine restarts the sounddevice stream. Recovers from silent callback death on Windows. The ring buffer is sized at open to `max(rate × 0.2 s, FFT_SIZE)` so a 16 kHz stream still fills one FFT frame.
-
-`start(device)` falls back to the system default when the requested device won't open (unplugged since it was saved, grabbed exclusively, index shifted) and logs a warning; `_last_device` is updated so auto-restarts stay on the working device.
-
-### Exerciser engine (`exerciser/engine.py`)
-
-Drone synthesizer + mic input + pitch detection in one class. Two independent rates: `in_sr` (mic; YIN, drone-notch, Lissajous reference sine, recording) and `sr` (drone output; oscillator phase increments, sample playback rate). Input health is checked on the `get_pitch()` timer by `_check_input_health()`: if the input callback has been silent for `INPUT_STALE_S` (1.5 s) or the stream never opened, it reopens, paced by `INPUT_RETRY_S` (3 s) so an absent mic doesn't hammer PortAudio. `input_error` (None when healthy) drives the drone tab's **MIC** status line via `ExerciserView._update_mic_status`.
-
-`_rebuild_oscillators` builds a per-voice list `_osc_freqs = [(freq, amp), ...]` driven by the current voicing (root / root+fifth / major / minor) and sound type:
-
-- **sine**: one oscillator per voice
-- **rich**: one oscillator per voice plus 8 harmonics each (decreasing amplitude)
-- **sample**: one playhead per voice through the loaded `_drone_sample` buffer
-
-For sample mode, `_render_sample_voices` runs in the audio callback and per-voice computes the playback rate as `(target_freq / sample_freq) * (sample_sr / output_sr)`, advances a float playhead through the sample buffer with wrap, interpolates with a Catmull-Rom cubic (4-tap; taps wrap mod-N across the crossfaded loop boundary), sums all voices, normalizes. Was 2-tap linear before v1.1.1 — cubic is audibly cleaner when a sample is pitched well away from its source note.
-
-### WAV-sample drone (`_install_sample` in `exerciser/engine.py`)
-
-Loaded WAV files and live recordings both go through `_install_sample`, which does three things before storing the buffer:
-
-1. **Trim attack + release** — up to 200ms from each end, capped at 10% of total length. Drops onset and decay so the looping region is steady-state.
-2. **Pitch detection** — YIN on a 2-second window centered on the trimmed middle. Used both for the per-voice playback rate AND for sizing the crossfade. Falls back to A4 (440 Hz) at low confidence.
-3. **Equal-power crossfade at the loop boundary** — last N samples become `tail * cos(πi/2N) + head * sin(πi/2N)` where N is min(4 periods, 150ms, 25% of sample). Constant-RMS curves so there's no energy dip across the boundary. Result: the mod-wrap from index L-1 to 0 in `_render_sample_voices` is seamless for any sustained tone.
-
-`_read_wav_file` at the bottom of the module handles 16/24/32-bit PCM and 32-bit float WAVs (probes the first 1024 samples on 4-byte width to distinguish int32 from float32). Stereo is downmixed to mono by averaging.
-
-### Recording
-
-`record_start()` / `record_stop_and_use()` / `record_cancel()` work with the existing input stream — the input callback appends each frame to `_recording_chunks` while `_recording` is True. The recording UI in `RecordSampleDialog` (`exerciser/view.py`) polls `engine.recorded_duration_s()` for the elapsed counter. 1.5-second hold-off on the Stop button so an accidental double-click can't immediately abort.
-
-### Sample persistence
-
-The active drone sample survives a restart. `ExerciserView` tracks the current sample's source path in `self._current_sample_path` and writes it to `exerciser_settings["last_sample_path"]` in `save_settings()`. On construction, if the saved `drone_type` is `"sample"` and the path still exists, it reloads via `engine.load_sample_wav()`; a missing/unreadable file falls back to the `rich` synth so the drone still sounds. Loaded WAVs persist by their own path; recordings (in-memory only) are auto-saved to `<config dir>/recordings/last_recording.wav` in `_after_record` so they have a path to remember. `engine.save_sample_wav(path)` writes the current sample as 16-bit PCM mono and backs both that auto-save and the **Drone > Sample > Save Sample As...** export.
-
-## Visualizer Modes (JI Drone tab)
-
-All six modes are draw methods on `ExerciserView`, dispatched from `_update_scope`. The render target is the `RoundScope` canvas widget (`exerciser/widgets.py`) — a `tk.Canvas` with a circular bezel + graticule drawn once and a `draw_mask()` z-order trick that keeps the bezel ring above content.
-
-| Mode | Implementation | Cost |
-|------|----------------|------|
-| **Lissajous** | `tk.Canvas` lines, drone reference sine vs mic input | Cheap; ~3 lines/frame |
-| **Waveform** | Canvas line; mic samples scaled to ±70% radius | Cheap |
-| **Spectrum** | Persistent canvas rectangles + cap lines, updated via `coords()` | Critical that items are persistent — recreating them per frame is what made the original implementation feel slow |
-| **Waterfall** | 50 persistent canvas lines, each one polyline of FFT magnitudes with perspective transform; new row pushed to front each frame | Each row stores its sprout-time hue, so the slow color cycle reads through history |
-| **Warp** | PIL framebuffer (220×220 RGB), zoom outward each frame + integer multiply decay + new audio-driven shapes via ImageDraw, pushed to canvas via `ImageTk.PhotoImage` | Circular alpha mask applied at display so corners don't poke past the bezel |
-| **Garden (beta)** | PIL framebuffer (280×280), branching plants with print-head ribbon stamping, leaves, species-styled flowers, and transient firefly overlay | See [Garden architecture](#garden-visualizer-architecture) below |
-
-**Persistent canvas items rule**: any visualizer that draws many shapes per frame must create them once and update via `.coords()` + `.itemconfigure()`. Spectrum and Waterfall were both written this way after Spectrum's first version felt slow. Tk hates `delete()` + `create_*()` churn.
-
-**PIL framebuffer rule**: Warp and Garden both apply a circular alpha mask before pushing to the canvas so their square framebuffers don't visibly protrude past the round bezel ring. The mask is cached by display size in `_get_garden_circle_mask` and shared between the two modes.
-
-**Settings migration**: invalid `visualizer_mode` values (e.g. "Phase Wheel" from the brief period that mode existed) fall back to "Lissajous" on load. See `_VALID_MODES` in `ExerciserView.__init__`.
-
-## Garden Visualizer Architecture
-
-The most involved visualizer. Sits in `_draw_garden` and a cluster of helpers (`_spawn_garden_plant`, `_garden_step_branch`, `_garden_branch_tip`, `_garden_draw_leaf`, `_garden_draw_flower`, `_draw_petal`, `_garden_scroll_left`, `_garden_step_fireflies`, `_spawn_garden_firefly`, `_garden_render_fireflies`).
-
-### Print-head ribbon model
-
-Each plant is a tree of "branches"; each branch has a print-head position (`x`, `y`), direction (`angle`), `speed`, `width`, `life`, `depth`, and a `rotation_index` for phyllotaxis. Per frame, every alive branch:
-
-1. Ages by 1; if `age >= life`, blooms a flower and dies
-2. Curves its direction by `drift` (from smoothed spectral centroid) + small bias toward vertical
-3. Advances its position by `speed * (1 + 1.5 * audio_env)` in the direction angle
-4. Stamps the current FFT cross-section as a symmetric rib perpendicular to the direction
-5. Drops a leaf if depth ≥ 1 and the leaf cooldown hit zero (alternating sides via `leaf_side`)
-6. Rolls a small per-frame chance of secondary bloom (most species have rate 0)
-
-### Branching (L-system + golden angle + apical dominance)
-
-Branching is triggered by audio amplitude peaks above 1.7× the smoothed envelope, with a 25-frame minimum gap between events. When triggered, `_garden_branch_tip` finds the most vigorous alive tip (max `(life-age) * width`), splits it into 2 children at `±GARDEN_BRANCH_FAN` from the parent direction (with a small golden-angle twist to vary which sides children take), and kills the parent.
-
-Each child inherits:
-- speed ← parent × `GARDEN_DEPTH_DECAY_SPEED` (0.78)
-- width ← parent × `GARDEN_DEPTH_DECAY_WIDTH` (0.62)
-- life  ← parent × `GARDEN_DEPTH_DECAY_LIFE`  (0.55)
-- depth ← parent + 1
-
-This is the apical-dominance idea: the original lineage's vigor is parceled out to children, who get successively smaller and shorter-lived. After `GARDEN_MAX_DEPTH` (4) generations, tips just keep extending without further splits.
-
-### Per-plant flower species
-
-Each plant rolls a `flower_style` dict at spawn time so all of its blooms match like a real species. Style axes:
-
-- `n_petals`: weighted from `(3, 5, 5, 6, 7, 8, 9, 13)` — Fibonacci-heavy, 5 doubled because pentamerous flowers dominate in nature
-- `shape`: `"round"` | `"teardrop"` | `"ray"` | `"spade"` — four petal silhouettes drawn as quad/quintuple polygons in `_draw_petal` (PIL's `ellipse` is axis-aligned so anything non-trivially rotated has to be a polygon)
-- `petal_aspect`: 0.7–1.8 ratio of radial length to side width
-- `center_ratio`: 0.25–0.65 fraction of flower radius taken by the contrasting center disc
-- `petal_overlap`: 0.9–1.25 — >1 makes neighbors touch
-- `size_scale`: 0.85–1.3 overall flower size modifier
-- `center_hue_offset`: complementary (0.5), triad (0.33), or analog (0.17), weighted toward complementary
-- `petal_rotation`: random starting angle so n-fold symmetry isn't always pointing up
-- `secondary_bloom_rate`: small per-frame chance (0..0.0015) of extra mid-branch flowers at 60% size — most species have rate 0
-
-Terminal flowers only fire at natural end-of-life (`age >= life`). Branches killed by going off-canvas or by being branched away don't flower — flowers visually mark branches that grew to maturity.
-
-### Garden composition
-
-When all branches in the current plant die, `_spawn_garden_plant` seeds a new plant `40px` to the right. Up to 8 plant records kept in memory; oldest dropped beyond that. When `_garden_next_plant_x` runs past the right edge, `_garden_scroll_left` shifts the framebuffer (and all branch x-coordinates AND the next-plant cursor AND every firefly's x-coordinate) left by 40% of canvas width — treadmill scroll.
-
-### Fireflies (transient overlay)
-
-Yellow-green dots that drift above the garden, spawning faster when sustained playing pumps `_garden_audio_env`. State per firefly: `x`, `y`, `vx`, `vy`, `phase`, `flicker_rate`, `age`, `life`, `hue`. Cap at 14 concurrent.
-
-Per frame: `_garden_step_fireflies` decrements a spawn cooldown and adds a new firefly when it hits 0. Then steps each one — random brownian-style impulse + damping + slight upward bias + phase advance. Kills any that wander out of bounds.
-
-**Fireflies are NOT written to the persistent buffer** (they'd leave trails). Instead, `_draw_garden` copies the persistent buffer each frame and `_garden_render_fireflies` paints them onto the copy as a transient overlay. Each firefly is rendered as a three-layer concentric glow stack (same trick as the tuner motor pilot), with brightness flickering via `0.55 + 0.45 * sin(phase)` and a fade-in/fade-out envelope at the start and end of life.
-
-### Audio mappings (Garden)
-
-| Audio feature | Where it goes |
-|---|---|
-| FFT log-bucketed magnitudes (18 bars) | Rib intensity profile across each branch's width |
-| Spectral centroid (smoothed) | Lateral drift on all branch directions (warm leans left, bright leans right) |
-| Smoothed RMS (`audio_env`) | Branch growth speed multiplier + firefly spawn rate boost |
-| Peak amplitude vs envelope | Branching trigger (>1.7× threshold + 25-frame gap) |
-| Hue accumulator (audio-independent) | Color cycle so old vs new plant material is visually distinct |
-
 ## Window Behavior
+
+**Minimum size** is measured, not fixed: `_set_minimum_size` (main.py) asks the notebook what its tabs need with the drone tab's scope at its smallest, so nothing is cut off at the minimum on any platform's fonts (935×619 on Windows at this machine's scaling). `test_layout` holds it under 1280×621, a maximised window on a 1920×1080 laptop at 150 %. On each tab one part gives when the window shrinks: the wheel area on the tuner tab, the round scope (240–380 px) on the drone tab.
 
 App opens **maximized** on every platform: `state('zoomed')` on Windows, `attributes('-zoomed', True)` on Linux/X11, screen-sized geometry fallback on macOS (Aqua has no programmatic maximize). The fallback geometry is the screen size + position (0, 0); the user can drag/resize from there.
 
 ## Tab-Specific Menu
 
-`main.py`'s `_rebuild_menubar(is_tuner)` builds a fresh menubar on every tab change. Both views expose `populate_menu(menubar)` to contribute their tab's menus — Tuner ▸ Settings… for the tuner, Drone / Exerciser Options for the exerciser.
+`main.py`'s `_rebuild_menubar(is_tuner)` builds a fresh menubar on every tab change. Both views expose `populate_menu(menubar)` to contribute their tab's menus — Tuner ▸ Settings… for the tuner; Drone (Sound, Voicing, Sample, Progression…, Start / Stop Progression, Next Chord) and Exerciser Options (Input, Output, Monitoring, Visualizer, Show ET Difference) for the exerciser.
 
 ## Branching Strategy
 
@@ -267,60 +233,14 @@ App opens **maximized** on every platform: `state('zoomed')` on Windows, `attrib
 
 `APP_VERSION` in `config.py` is the manual source of truth — bump it when preparing a release. Also update `installer.iss`'s build-comment example and create a matching `release_notes_vX.Y.Z.md` file. The `AppId` GUID in `installer.iss` is stable across releases — **do not change** it or Windows will install upgrades in parallel instead of replacing.
 
-Release notes file format mirrors what landed for v0.9.0 and v1.0.0: a "What's new since vX.Y.Z" section at the top (when applicable), then the standard feature lists, then Installs and Known limitations sections. Screenshots embed via `https://raw.githubusercontent.com/stohrermusic/justatuner/main/img/{tuner,drone}.png` URLs.
-
-## Release Process
-
-```bash
-# 1. Bump version in config.py and installer.iss
-# 2. Write release_notes_vX.Y.Z.md
-# 3. Commit on beta and push
-git push origin beta
-
-# 4. Merge beta into main
-git checkout main
-git pull --ff-only
-git merge --no-ff beta -m "Merge beta into main: vX.Y.Z release"
-git push origin main
-
-# 5. Create the release — triggers CI on the `release` event, which
-#    attaches all three platform binaries to the release page
-gh release create vX.Y.Z --target main --title "JustATuner vX.Y.Z" \
-    --notes-file release_notes_vX.Y.Z.md
-```
-
-## CI/CD (GitHub Actions)
-
-Single workflow at `.github/workflows/build.yml`. Three matrix entries:
-
-- **`windows-latest`** — Python 3.11, `pip install -r requirements.txt`, `python build.py`, then Inno Setup (`choco install innosetup`) wraps `dist\JustATuner.exe` into `JustATuner-Windows-Setup-{APP_VERSION}.exe`. Only the installer is published; the bare `.exe` is not.
-- **`macos-latest`** — Apple Silicon. Same Python install, `python build.py` produces `dist/JustATuner.app`, packaged to `JustATuner-macOS.zip` with `ditto -c -k --keepParent` (preserves the bundle's internal symlinks; `zip -r` would break the code-signature seal). CI verifies the mic key and the code signature, including on an unzipped copy of the final artifact.
-- **`ubuntu-latest`** — `apt-get install libportaudio2`, then build, rename to `JustATuner-Linux`.
-
-Before the PyInstaller step, the Windows and Linux runners install the Rust toolchain (`dtolnay/rust-toolchain@stable`) and `maturin build` the `tuner_renderer/` crate, then `pip install` the resulting `tuner_render` wheel so `build.py` bundles the GPU strobe renderer. Adds a Rust compile (~1–2 min/runner) to those builds. The macOS runner skips the Rust steps entirely — macOS is canvas-only (see Per-Platform Constraints).
-
-Triggers: push to `main` or `beta`, release `created`, manual `workflow_dispatch`. On release events, the `softprops/action-gh-release@v2` step attaches each platform's artifact to the release page (bumped from `@v1`, which ran on the soon-to-be-removed Node 20).
-
-## Config File Location
-
-User settings live in `app_settings.json` at:
-
-| Platform | Location |
-|----------|----------|
-| Windows | `%APPDATA%\JustATuner\` |
-| macOS | `~/Library/Application Support/JustATuner/` |
-| Linux | `$XDG_CONFIG_HOME/JustATuner/` (or `~/.config/JustATuner/`) |
-
-Schema lives in `config.py`'s `DEFAULT_SETTINGS`. Anything read at runtime MUST exist in `DEFAULT_SETTINGS` — the merge in `load_settings` only preserves keys that already appear in the defaults, so runtime-only keys silently disappear on next launch.
-
-Top-level keys: `tuner_settings` (dict), `exerciser_settings` (dict), `audio_input_device` (int or None — cached PortAudio index), `audio_input_device_name` (str or None — the real persisted choice, see Input device by name), `active_tab` (str — "tuner" or "exerciser").
+**Release notes are short and written from the user's side** (Matt's rule, adopted here 2026-11-25). "Bug fixes." can be the whole note; a new feature or a major fix gets one line saying what it is and where to find it. Bold is for the names of things in the UI only. Anything shipped that no human could drive (the microphone path on a Mac) is named in the notes. The notes for v0.9.0 to v1.1.3 are feature catalogs with install and screenshot sections, written under the earlier rule: do not copy their shape, and do not repeat what the README already says. The user guide and tooltips are updated with the release.
 
 ## Per-Platform Constraints
 
 - **Apple Silicon only on macOS** — `sounddevice`'s Intel wheel doesn't reliably bundle PortAudio. JustATuner is audio-only, so an Intel build with no audio isn't worth shipping. README points Intel Mac users at `brew install portaudio` + From-Source.
 - **No code signing on any platform**. Windows uses SmartScreen "Run anyway" + UAC; macOS needs `xattr -cr` to clear the quarantine flag; Linux needs `chmod +x`. README documents all three.
 - **macOS mic permission must be declared in the bundle — and the bundle must be re-signed after patching it.** `build.py`'s `_patch_macos_plist()` adds `NSMicrophoneUsageDescription` to the `.app` Info.plist post-build; without it macOS silently denies microphone access. v1.0.0 shipped without it (an extraction regression). But patching the plist after PyInstaller's ad-hoc signing breaks the signature seal, and TCC also silently denies (never prompts) when the signature doesn't validate — so v1.1.0/v1.1.1 had the key yet still never asked for the mic. `_resign_macos_app()` re-signs after the patch, and CI packages with symlink-preserving `ditto` (not `zip -r`) and runs `codesign --verify --deep --strict` on both the built app and the unzipped artifact. Users upgrading from a broken build may need `tccutil reset Microphone com.stohrer.justatuner` if macOS cached a denial.
-- **GPU tuner renderer is built in CI** (v1.1.0+), **Windows and Linux only**. The Rust/wgpu `tuner_render` crate lives in `tuner_renderer/` (copied from SSC); maturin builds it on those runners and `build.py`'s `--hidden-import` capability check bundles it, with `tuner/view.py` falling back to the Tk canvas renderer when it's absent. **v1.0.0 shipped without it** — the extraction brought over the Python integration in `tuner/view.py` but not the crate or the build wiring, so end users got canvas-only while a stray local `tuner_render` install masked the gap in dev. Fixed in v1.1.0.
+- **GPU tuner renderer is built in CI** (v1.1.0+), **Windows and Linux only**. The Rust/wgpu `tuner_render` crate lives in `tuner_renderer/` (copied from SSC); maturin builds it on those runners and `build.py`'s `--hidden-import` capability check bundles it, with `tuner/view.py` falling back to the Tk canvas renderer when it's absent. **v1.0.0 shipped without it** — the extraction brought over the Python integration in `tuner/view.py` but not the crate or the build wiring, so end users got canvas-only while a stray local `tuner_render` install masked the gap in dev. Fixed in v1.1.0. Since 2026-10-06 the renderer asks for the adapter's real texture limits (not the 2048 px downlevel cap), clamps every configure, presents with Mailbox where offered (0.16 ms/frame vs 16.67 for Fifo), exposes `adapter_info()` / `present_mode()`, and the view treats a `Cpu` adapter as no GPU; every surface call is guarded against the pyo3 `PanicException` (a `BaseException`) and routed through `_tuner_gpu_fallback`. A local `python -m maturin build --release --manifest-path tuner_renderer/Cargo.toml` then `pip install --force-reinstall --no-deps tuner_renderer/target/wheels/tuner_render-*.whl` is how the dev box gets the current crate; the installed wheel is otherwise whatever was built last (SSC's and this repo's crates share the module name).
 - **macOS is canvas-only — never load `tuner_render` on darwin.** Tk Aqua draws all widgets into a single NSView per toplevel, and `winfo_id()` returns an internal `MacDrawable` pointer ("the value has no meaning outside Tk" — Tk docs), not an NSView. `tuner_renderer/src/platform.rs` treats the handle as an NSView, so wgpu's Metal backend segfaults in `objc_msgSend` during surface creation — a native crash the Python `except` fallback in `tuner/view.py` can never catch. Three layers enforce this: `tuner/view.py` skips the `tuner_render` import on darwin, `build.py` skips the `--hidden-import` on darwin, and CI skips the Rust build on the macOS runner. The v1.1.0 macOS zip shipped with the renderer bundled and likely crashed at launch. Even a real NSView wouldn't be enough: a CAMetalLayer on the shared view would paint over the entire window, so a macOS GPU path would need a dedicated subview managed natively (plus Retina scale handling).
 - **CoreAudio does not resample.** A stream opened at 44.1 kHz on a device that only does 16/24/48 kHz fails outright on macOS (Windows/PulseAudio silently convert). Never call `sd.InputStream`/`sd.OutputStream` directly — go through the `audio_utils` helpers and read the returned rate. Unverified on real hardware as of v1.1.3; the retry path is mock-tested.
 - **Cmd-Q must be routed through `_on_close`.** On macOS, Cmd-Q and the app menu's Quit fire Tk's `::tk::mac::Quit`, which by default exits the process without running the `WM_DELETE_WINDOW` handler — settings would silently never save. `main.py` registers `root.createcommand("::tk::mac::Quit", self._on_close)` on darwin.
@@ -329,6 +249,20 @@ Top-level keys: `tuner_settings` (dict), `exerciser_settings` (dict), `audio_inp
 
 JustATuner started as a "what if the SSC tuner was its own free app for musicians who aren't repair techs" question. The strobe tuner half is a direct extraction of `tuner_engine.py`, `audio_utils.py`, and `tuner_tab.py`, with `TunerTabMixin` refactored into a standalone `TunerView` class that takes `(parent, root, settings)` in its constructor instead of pulling them from `self`. Tuner bugfixes that land in SSC should be ported here when relevant; this app doesn't import from SSC at runtime — the files are duplicated, by design, so the two projects can evolve independently.
 
-The JI Drone half was the original JustATone Python prototype (still in `C:\code\justatone` as legacy files alongside the now-current Rust/bevy garden visualizer). Brought over wholesale and adapted: `AudioEngine`, `intervals.py`, `pitch.py`, `widgets.py` are essentially unchanged from the prototype; `view.py` is rebuilt as an embeddable Frame.
+The JI Drone half was the original JustATone Python prototype (removed from the JustATone repo on 2026-05-28, when that project became Rust/bevy only; this repo is now the only home of that code). Brought over wholesale and adapted: `AudioEngine`, `intervals.py`, `pitch.py`, `widgets.py` are essentially unchanged from the prototype; `view.py` is rebuilt as an embeddable Frame.
 
 The garden visualizer in this app is a fresh take on the garden vision from the JustATone Rust pivot — done in Tk + PIL instead of bevy + wgpu. Different stack, same spirit.
+
+## Companion files
+
+The detail lives beside this file, split by subject so each stays short. Edit the companion in the same commit as the code it describes; the traps ledger above stays here.
+
+- **CLAUDE-tuner.md** — the strobe tuner engine (FFT, the Hann estimator, phase tracking, stream health, the synthetic source)
+- **CLAUDE-drone.md** — the drone engine (synth, samples, recording, drone-bleed cancellation, the room table, progressions), the visualizer modes, the garden
+- **CLAUDE-testing.md** — the fourteen suites and their rules, `--selftest`, `--tour`, smoke-test patterns
+- **CLAUDE-build.md** — PyInstaller and macOS signing, the release process, CI, the config folder
+
+@CLAUDE-tuner.md
+@CLAUDE-drone.md
+@CLAUDE-testing.md
+@CLAUDE-build.md
