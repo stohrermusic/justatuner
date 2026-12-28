@@ -12,9 +12,11 @@ mode, seconds in seconds mode; ignored in manual mode). Examples:
     Dm7 G7 Cmaj7:2            ii-V-I, the I held two bars
 """
 import json
+import math
 import os
 import re
 
+from config import keep_damaged_copy, write_json
 from exerciser.engine import VOICING_SYMBOLS
 from exerciser.intervals import NOTE_NAMES
 
@@ -55,6 +57,9 @@ class Progression:
         self.mode = mode
         self.bpm = float(bpm)
         self.beats_per_bar = int(beats_per_bar)
+        # A tempo of 0 in a hand-edited file divided by zero on the timer.
+        if not (0 < self.bpm < math.inf) or self.beats_per_bar < 1:
+            raise ValueError("the tempo and the beats per bar must be more than 0")
 
     def step_seconds(self, step):
         """How long a step sounds in the timed modes (None in manual mode)."""
@@ -88,7 +93,10 @@ class Progression:
 
     @classmethod
     def from_dict(cls, d):
-        return cls(d.get("name", "Untitled"), parse_steps(d.get("text", "")), d.get("mode", "bars"),
+        """Raises ValueError for anything that is not a saved progression."""
+        if not isinstance(d, dict) or not isinstance(d.get("text", ""), str):
+            raise ValueError("not a progression")
+        return cls(str(d.get("name", "Untitled")), parse_steps(d.get("text", "")), d.get("mode", "bars"),
                    d.get("bpm", 90), d.get("beats_per_bar", 4))
 
 
@@ -102,7 +110,10 @@ def parse_chord(token):
     if quality not in _SYMBOL_TO_VOICING:
         raise ValueError(f"unknown chord type {quality!r} in {token!r} "
                          f"(known: {', '.join(repr(s) for s in sorted(_SYMBOL_TO_VOICING) if s)})")
-    return Step(root % 12, _SYMBOL_TO_VOICING[quality], float(length) if length else 1.0)
+    length = float(length) if length else 1.0
+    if length <= 0:
+        raise ValueError(f"the length in {token!r} must be more than 0")
+    return Step(root % 12, _SYMBOL_TO_VOICING[quality], length)
 
 
 def parse_steps(text):
@@ -131,24 +142,31 @@ def progressions_path(config_dir):
 
 def load_progressions(config_dir):
     """The user's saved progressions (never the presets). A missing or
-    unreadable file is an empty list, never an exception."""
+    unreadable file is an empty list, never an exception; a damaged one is
+    copied aside first, because the next Save writes over it."""
+    path = progressions_path(config_dir)
     try:
-        with open(progressions_path(config_dir), "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        out = []
-        for d in data.get("progressions", []):
-            try:
-                out.append(Progression.from_dict(d))
-            except (ValueError, TypeError, AttributeError):
-                continue
-        return out
-    except (OSError, ValueError):
+        saved = data.get("progressions", []) if isinstance(data, dict) else None
+        if not isinstance(saved, list):
+            raise ValueError("not a list of progressions")
+    except OSError:
         return []
+    except ValueError as e:
+        keep_damaged_copy(path, e)
+        return []
+    out = []
+    for d in saved:
+        try:
+            out.append(Progression.from_dict(d))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return out
 
 
 def save_progressions(config_dir, progressions):
-    with open(progressions_path(config_dir), "w", encoding="utf-8") as f:
-        json.dump({"progressions": [p.to_dict() for p in progressions]}, f, indent=2)
+    write_json(progressions_path(config_dir), {"progressions": [p.to_dict() for p in progressions]})
 
 
 class ProgressionPlayer:
@@ -160,6 +178,12 @@ class ProgressionPlayer:
     distinct chord is sounded once until the engine reports its bleed
     cancelled), countin, playing, stopped. All clocks are the caller's
     `now` seconds, so tests run with a fake clock.
+
+    What was learned about the room is void when a stream reopens (a tab
+    switch, another device), and a chord shorter than the 3.4 s listen can
+    never be learned while it plays. So a progression whose chords are no
+    longer known stops to listen again, then counts in and goes on from the
+    chord it was on (2026-12-28: chords at 90 BPM were never heard again).
     """
 
     def __init__(self, progression, engine, apply_chord):
@@ -171,6 +195,7 @@ class ProgressionPlayer:
         self.loops = 0
         self._cal = []
         self._cal_index = 0
+        self._heard = set()           # listens done, see _attempt
         self._t_step = 0.0
         self._t_countin = 0.0
 
@@ -181,16 +206,7 @@ class ProgressionPlayer:
             raise ValueError("the progression has no chords")
         self.index = 0
         self.loops = 0
-        if self.engine.monitoring == "speakers" and self.engine.drone_type != "sample":
-            self._cal = [c for c in self.prog.distinct_chords()
-                         if not self._known(c)]
-        else:
-            self._cal = []
-        if self._cal:
-            self.state = "calibrating"
-            self._cal_index = 0
-            self.apply_chord(*self._cal[0])
-        else:
+        if not self._listen_if_needed():
             self._begin_countin(now)
 
     def stop(self):
@@ -208,8 +224,13 @@ class ProgressionPlayer:
         self.apply_chord(self.prog.steps[self.index].root, self.prog.steps[self.index].voicing)
 
     def tick(self, now):
+        if self.state in ("countin", "playing") and self._listen_if_needed():
+            return
         if self.state == "calibrating":
-            if self.engine.bleed_status() == "ready":
+            if not self.engine.listens_to_room():
+                self._begin_countin(now)       # no microphone, headphones: nothing to listen with or for
+            elif self.engine.bleed_status() == "ready":
+                self._heard.add(self._attempt(self._cal[self._cal_index]))
                 self._cal_index += 1
                 if self._cal_index < len(self._cal):
                     self.apply_chord(*self._cal[self._cal_index])
@@ -217,9 +238,7 @@ class ProgressionPlayer:
                     self._begin_countin(now)
         elif self.state == "countin":
             if now - self._t_countin >= self.prog.count_in_seconds():
-                self.state = "playing"
-                self._t_step = now
-                self.apply_chord(self.prog.steps[0].root, self.prog.steps[0].voicing)
+                self._play_step(now)
         elif self.state == "playing" and self.prog.mode != "manual":
             if now - self._t_step >= self.prog.step_seconds(self.prog.steps[self.index]):
                 self.next(now)
@@ -242,8 +261,8 @@ class ProgressionPlayer:
                 d["countin"] = min(self.prog.beats_per_bar, int(elapsed / beat) + 1)
             else:
                 d["countin"] = max(1, int(total - elapsed) + 1)
-            d["current"] = steps[0].symbol(transposition_offset)
-            d["next"] = steps[1 % len(steps)].symbol(transposition_offset) if len(steps) > 1 else ""
+            d["current"] = steps[self.index].symbol(transposition_offset)
+            d["next"] = steps[(self.index + 1) % len(steps)].symbol(transposition_offset) if len(steps) > 1 else ""
         elif self.state == "playing":
             d["current"] = steps[self.index].symbol(transposition_offset)
             d["next"] = steps[(self.index + 1) % len(steps)].symbol(transposition_offset)
@@ -256,19 +275,37 @@ class ProgressionPlayer:
 
     # -- internal --
 
+    def _listen_if_needed(self):
+        """Go and sound every chord the engine has not heard in this room.
+        False when there is none, or nothing to listen for."""
+        if not self.engine.listens_to_room():
+            return False
+        cal = [c for c in self.prog.distinct_chords()
+               if self._attempt(c) not in self._heard and not self._known(c)]
+        if not cal:
+            return False
+        self._cal = cal
+        self._cal_index = 0
+        self.state = "calibrating"
+        self.apply_chord(*cal[0])
+        return True
+
+    def _play_step(self, now):
+        self.state = "playing"
+        self._t_step = now
+        step = self.prog.steps[self.index]
+        self.apply_chord(step.root, step.voicing)
+
     def _known(self, chord):
         root, voicing = chord
-        from exerciser.engine import VOICINGS
         from exerciser.intervals import note_freq
-        base = note_freq(root, self._octave())
-        freqs = []
-        for ratio, _ in VOICINGS[voicing]:
-            f = base * ratio
-            if self.engine.drone_type == "rich":
-                freqs += [f * n for n in range(1, 9)]
-            else:
-                freqs.append(f)
-        return self.engine.room_known(freqs)
+        return self.engine.chord_known(note_freq(root, self._octave()), voicing)
+
+    def _attempt(self, chord):
+        """One listen: this chord, in this room, with this sound. Never
+        repeated, so a chord that will not stay known cannot stop the music
+        again and again."""
+        return chord, self.engine.room_number, self.engine.drone_type, self._octave()
 
     def _octave(self):
         import math
@@ -281,6 +318,4 @@ class ProgressionPlayer:
         self.state = "countin"
         self._t_countin = now
         if self.prog.count_in_seconds() <= 0:
-            self.state = "playing"
-            self._t_step = now
-            self.apply_chord(self.prog.steps[0].root, self.prog.steps[0].voicing)
+            self._play_step(now)

@@ -179,6 +179,49 @@ def main():
     check("closing it clears the handle", lambda: app._latency_dialog is None)
     check("tuner still running on its tone after the dialogs", lambda: app.tuner._tuner_running)
 
+    # ---- the latency test holds the microphone; nothing else may ----
+    # 2026-12-28: a tab switch during the 2.5 s measurement opened the mic
+    # under it, and closing the dialog and opening it again ran two at once.
+    import threading
+    import audio_latency
+    gate, running, most = threading.Event(), [], []
+
+    def slow_measure(input_device=None):
+        running.append(1)
+        most.append(len(running))
+        gate.wait(10)
+        running.pop()
+        r = audio_latency.LatencyResult()
+        r.message = "planted"
+        return r
+    real_measure, audio_latency.measure = audio_latency.measure, slow_measure
+
+    def latency_dialog():
+        app._open_latency_test()
+        _run(app, 0.2)
+        d = app._latency_dialog
+        return d, [b for b in _widgets(d, "Button") if b.cget("text") == "Run Test"][0]
+    dlg, run_btn = latency_dialog()
+    run_btn.invoke()
+    _run(app, 0.3)
+    app.notebook.select(app.exerciser_frame)
+    _run(app, 0.4)
+    check("a tab switch during the latency test opens neither engine",
+          lambda: running and not app.exerciser._running and not app.tuner._tuner_running)
+    dlg.destroy()
+    dlg, run_btn = latency_dialog()
+    run_btn.invoke()
+    _run(app, 0.3)
+    check(f"a second test during the first does not start ({max(most)} at once)", lambda: max(most) == 1)
+    gate.set()
+    _run(app, 0.6)
+    check("when it ends, the tab in front gets the microphone",
+          lambda: app.exerciser._running and not app.tuner._tuner_running and not app._latency_busy)
+    if app._latency_dialog is not None:
+        app._latency_dialog.destroy()
+    audio_latency.measure = real_measure
+    _run(app, 0.2)
+
     # ---- the progression editor ----
     app.notebook.select(app.exerciser_frame)
     _run(app, 0.3)
@@ -205,6 +248,13 @@ def main():
         d._add_chord()
         d._add_chord()
         check("the picker appends chord symbols", lambda: d.text_var.get() == "Am7:2 | Am7:2")
+        d._capture_key()
+        d.focus_force()
+        _run(app, 0.1)
+        d.event_generate("<KeyPress-Escape>")
+        _run(app, 0.1)
+        check(f"Escape gives up choosing the key and leaves it as it was ({ex.advance_key})",
+              lambda: d.winfo_exists() and ex.advance_key == "space" and "space" in d.key_btn.cget("text"))
         d.name_var.set("tour-saved")
         d.mode_var.set("manual")
         d._save()
@@ -219,9 +269,14 @@ def main():
         d.name_var.set("tour-saved")
         d._delete()
         check("Delete removes a saved progression", lambda: not any(v == "Saved: tour-saved" for v in d.pick["values"]))
-        d.destroy()
+        d.focus_force()
+        d.event_generate("<KeyPress-Escape>")
         _run(app, 0.2)
+        check("Escape closes the editor", lambda: not d.winfo_exists())
+        if d.winfo_exists():
+            d.destroy()
 
+    app.exerciser.stop()
     app.tuner.stop()
     app.root.destroy()
     print("=" * 60)

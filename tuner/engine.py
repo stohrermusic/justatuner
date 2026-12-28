@@ -114,13 +114,17 @@ NUM_RINGS = MAX_OCTAVE - MIN_OCTAVE + 1  # 7 rings = 7 octaves
 class TunerResult:
     """Result of one analysis frame."""
     __slots__ = ['magnitudes', 'phase_offsets', 'cents_errors', 'active',
-                 'ring_magnitudes', 'ring_phase_offsets']
+                 'ring_magnitudes', 'ring_phase_offsets', 'note_pc']
 
     def __init__(self):
         self.magnitudes = [0.0] * 12       # Energy per pitch class (0-1 normalized)
         self.phase_offsets = [0.0] * 12     # Accumulated rotation angle in degrees
         self.cents_errors = [0.0] * 12      # Current cents error from reference
         self.active = [False] * 12          # Whether wheel is "lit"
+        # The pitch class to name in the readout: the note nearest to the
+        # frequency the loudest wheel measured (-1 = no signal). Not simply
+        # the loudest wheel: see analyze_buffer.
+        self.note_pc = -1
         # Per-ring (per-octave) magnitudes for each pitch class.
         # ring_magnitudes[pc][ring_idx] = energy at that specific octave.
         # Drives per-ring brightness — the played octave's ring appears
@@ -151,6 +155,7 @@ class TunerEngine:
         self._running = False
         self._window = None
         self._last_device = None   # For auto-restart
+        self._fallback_logged = None
         self._stale_count = 0      # Consecutive stale reads
         self.last_error = None     # Set when stream restart fails
         self._sample_rate = SAMPLE_RATE  # Rate the open stream actually runs at
@@ -256,8 +261,10 @@ class TunerEngine:
             # simply gone) shouldn't leave the tuner dead — fall back to
             # the system default and remember that for auto-restarts.
             if device is not None:
-                _log.warning("Input device %r failed (%s); trying system default",
-                             device, e)
+                if (device, str(e)) != self._fallback_logged:   # once, not at every retry
+                    _log.warning("Input device %r failed (%s); trying system default",
+                                 device, e)
+                    self._fallback_logged = (device, str(e))
                 try:
                     self._open_stream(None)
                     self._last_device = None
@@ -286,8 +293,15 @@ class TunerEngine:
         # (Bluetooth HFP) 200 ms is only 3200 samples.
         size = max(int(rate * BUFFER_SECONDS), FFT_SIZE)
         self._ring_buffer = AudioRingBuffer(size)
+        try:
+            stream.start()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
         self._stream = stream
-        self._stream.start()
 
     @property
     def sample_rate(self):
@@ -390,13 +404,22 @@ class TunerEngine:
         self._stream = None
         self._window = np.hanning(FFT_SIZE).astype(np.float32)
 
-        try:
-            self._open_stream(self._last_device)
+        # The device it was on, then the system default, as start() does. With
+        # neither, the tab shows last_error and tries again every few seconds.
+        failure = None
+        for device in ([self._last_device] if self._last_device is None else [self._last_device, None]):
+            try:
+                self._open_stream(device)
+            except Exception as e:
+                failure = e
+                _log.warning("Audio stream restart failed (device %r): %s",
+                             device if device is not None else "default", e)
+                continue
+            self._last_device = device
             self.last_error = None
-        except Exception as e:
-            _log.warning("Audio stream restart failed: %s", e)
-            self._running = False
-            self.last_error = f"Audio stream lost: {e}"
+            return
+        self._running = False
+        self.last_error = f"Audio stream lost: {failure}"
 
     def analyze_buffer(self, audio):
         """Analyze a raw audio buffer. Used by analyze() and tests.
@@ -437,9 +460,11 @@ class TunerEngine:
         threshold = noise_floor * sensitivity_scale
 
         max_mag = 0.0
+        loudest_freq = 0.0      # what the loudest wheel's strongest octave measured
 
         for pc in range(12):
             total_mag = 0.0
+            wheel_freq = 0.0
             best_mag = 0.0
             best_octave = -1
             ring_real = [False] * NUM_RINGS     # a real peak of its own on this ring, this frame
@@ -488,8 +513,6 @@ class TunerEngine:
                                     self._ring_phase_offsets[pc][oct_idx] %= 360.0
 
             result.magnitudes[pc] = total_mag
-            if total_mag > max_mag:
-                max_mag = total_mag
 
             # Overall cents error and phase from strongest octave (for VU meter)
             if best_octave >= 0:
@@ -503,11 +526,16 @@ class TunerEngine:
                     if 0 < pb < len(mags) - 1:
                         af = hann_peak_freq(mags, pb, bin_freq)
                         if af > 0 and best_freq > 0:
+                            wheel_freq = af
                             cents = 1200.0 * math.log2(af / best_freq)
                             cents = max(-CENTS_CLAMP, min(CENTS_CLAMP, cents))
                             result.cents_errors[pc] = cents
                             self._phase_offsets[pc] += cents * self._drift_rates[pc] * dt
                             self._phase_offsets[pc] %= 360.0
+
+            if total_mag > max_mag:
+                max_mag = total_mag
+                loudest_freq = wheel_freq
 
             result.phase_offsets[pc] = self._phase_offsets[pc]
             for r in range(NUM_RINGS):
@@ -532,6 +560,15 @@ class TunerEngine:
                 result.magnitudes[pc] /= max_mag
                 for r in range(NUM_RINGS):
                     result.ring_magnitudes[pc][r] /= max_mag
+            # The readout names the note nearest to what the loudest wheel
+            # measured. Low down, semitones are closer together than the FFT's
+            # bins (10.8 Hz), so neighbouring wheels read the same peak and
+            # tie; the first of them won, and an in-tune F2 was named
+            # "E3 +100c" (26 of the 52 notes A1-C6 for a pure tone, measured
+            # 2026-12-28). They all measure the same frequency, so that decides.
+            if loudest_freq > 0:
+                semitones = 12.0 * math.log2(loudest_freq / self._reference_pitch)
+                result.note_pc = (int(round(semitones)) + 9) % 12
         else:
             # No real signal — zero everything so wheels stay dark
             for pc in range(12):

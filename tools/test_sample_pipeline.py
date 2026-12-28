@@ -287,14 +287,15 @@ while fade < 50:
         break
 test(f"drone off fades to exact 0 in {fade} block(s)", fade <= 2 and e._current_amp == 0.0 and not buf.any())
 
-# rich = harmonics 1..8 per voice (fundamental + 7 overtones).
+# rich = harmonics 1..8 per voice (fundamental + 7 overtones); one that two
+# voices share is one oscillator (2026-12-28).
 counts = {}
 for v in ("root", "fifth", "major"):
     e.set_drone(voicing=v, dtype="rich")
     counts[v] = len(e._osc_freqs)
 e.set_drone(voicing="root")
 ratios = [fr / e.drone_freq for fr, _ in e._osc_freqs]
-test(f"rich oscillator counts {counts} (8 per voice)", counts == {"root": 8, "fifth": 16, "major": 24})
+test(f"rich oscillator counts {counts}", counts == {"root": 8, "fifth": 14, "major": 20})
 test(f"rich root harmonics are 1..8 x f ({[round(r, 3) for r in ratios]})", np.allclose(ratios, np.arange(1, 9)))
 
 
@@ -366,6 +367,87 @@ test("save with no sample raises ValueError", raised)
 e.clear_sample()
 test(f"clear_sample: sample_info {e.sample_info()}, drone_type {e.drone_type!r}",
      e.sample_info() == (None, None) and e.drone_type == "rich" and e._sample_phases is None)
+
+
+# ============================================
+# FILES WITH NOTHING TO PLAY, AND A CHORD CHANGED MID-BLOCK (2026-12-28)
+# ============================================
+# A WAV with no audio in it was accepted, and the output callback then failed
+# on its first block: no sound until the tab was left, and the output reopened
+# every three seconds. The same end came from changing the voicing while a
+# sample drone played.
+print("\n--- Files that cannot be a drone ---")
+empty = os.path.join(TMP, "zero_bytes.wav")
+open(empty, "wb").close()
+cases = {
+    "a 0-byte file": empty,
+    "a WAV with no audio in it": write_wav("no_frames.wav", b"", SR, 2),
+    "a 10-sample WAV": write_wav("ten.wav", pcm_bytes(tone_h2(440, 1)[:10], 2), SR, 2),
+    "a silent WAV": write_wav("silent.wav", pcm_bytes(np.zeros(SR), 2), SR, 2),
+    "a float WAV holding NaN": write_float_wav("nan.wav", np.full(SR, np.nan), SR),
+}
+for what, path in cases.items():
+    e = AudioEngine()
+    try:
+        e.load_sample_wav(path)
+        why = None
+    except ValueError as err_:
+        why = str(err_)
+    except Exception as err_:
+        why = ""
+        print(f"        {type(err_).__name__}: {err_}")
+    test(f"{what} is refused with a reason ({why!r}), and the drone keeps its sound",
+         bool(why) and e.drone_type == "rich" and e.sample_info() == (None, None))
+cut = write_wav("cut.wav", pcm_bytes(tone_h2(220, 1.0), 2), SR, 2, channels=2)
+with open(cut, "r+b") as f:
+    f.truncate(os.path.getsize(cut) - 3)          # cut off in the middle of a frame
+try:
+    d_cut, _sr = _read_wav_file(cut)
+    test(f"a stereo file cut off mid-frame still loads ({len(d_cut)} samples)", len(d_cut) > SR // 4)
+except Exception as err_:
+    test(f"a stereo file cut off mid-frame still loads ({type(err_).__name__}: {err_})", False)
+e = AudioEngine()
+cyc = write_wav("cycle.wav", pcm_bytes(np.sin(2 * np.pi * np.arange(200) / 200), 2), SR, 2)
+e.load_sample_wav(cyc)
+test("a single-cycle waveform (200 samples) is still a drone", e.drone_type == "sample")
+
+print("\n--- The voicing changes while a block is being rendered ---")
+
+
+class ChangesMidBlock(np.ndarray):
+    """The sample buffer; reading it runs `hook` once, which stands in for
+    the UI thread changing the voicing inside the audio callback."""
+    hook = None
+
+    def __getitem__(self, k):
+        cls = ChangesMidBlock
+        if cls.hook is not None and isinstance(k, np.ndarray):
+            h, cls.hook = cls.hook, None
+            h()
+        return np.asarray(self)[k]
+
+
+e = AudioEngine()
+e.load_sample_wav(write_wav("tone.wav", pcm_bytes(tone_h2(220, 1.0), 2), SR, 2))
+e.set_drone(on=True, voicing="root", volume=0.3)
+e._drone_sample = e._drone_sample.view(ChangesMidBlock)
+buf = np.zeros((1024, 1), dtype=np.float32)
+try:
+    for v in ("dom7", "root", "major", "maj7", "fifth"):
+        ChangesMidBlock.hook = lambda v=v: e.set_drone(voicing=v)
+        e._output_callback(buf, 1024, None, None)
+        e._output_callback(buf, 1024, None, None)
+    n_heads = len(e._sample_phases)
+    test(f"five changes inside a block: the output goes on, one playhead per voice ({n_heads} for a fifth)",
+         n_heads == 2 and float(np.max(np.abs(buf))) > 0.01)
+except Exception as err_:
+    test(f"five changes inside a block: the output goes on ({type(err_).__name__}: {err_})", False)
+e._osc_freqs = e._osc_freqs + [(500.0, 0.5)]          # the instant between the two lists being replaced
+try:
+    e._output_callback(buf, 1024, None, None)
+    test("a block rendered between the two halves of the change goes on", True)
+except Exception as err_:
+    test(f"a block rendered between the two halves of the change goes on ({type(err_).__name__}: {err_})", False)
 
 
 # ============================================

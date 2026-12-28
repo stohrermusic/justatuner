@@ -39,6 +39,7 @@ import faulthandler  # noqa: E402
 # for the runner's whole 600 s with no output, 2026-10-06).
 faulthandler.dump_traceback_later(240, exit=True)
 
+import numpy as np  # noqa: E402
 import tkinter as tk  # noqa: E402
 from tkinter import messagebox  # noqa: E402
 
@@ -95,6 +96,7 @@ def main():
     print("=" * 60)
     from main import JustATunerApp
     from exerciser.intervals import note_freq
+    import exerciser.view as ev_mod
 
     app = JustATunerApp(autostart=False)
     app.root.state("normal")
@@ -256,12 +258,120 @@ def main():
     entry.destroy()
     ex._prog_next()
     check("Next button advances to G", lambda: ex.root_note == 7)
+
+    # 2026-12-28: TRANSPOSE kept the keyboard after a pick, and the key then
+    # did nothing until something else was clicked.
+    box = [w for w in ex.note_buttons[0].master.master.winfo_children()[1].winfo_children()
+           if w.winfo_class() == "TCombobox"][0]
+    box.focus_force()
+    box.event_generate("<<ComboboxSelected>>")
+    _run(app, 0.1)
+    (app.root.focus_get() or app.root).event_generate("<KeyPress-space>")
+    _run(app, 0.2)
+    check(f"manual: after picking a TRANSPOSE key the space key still advances (root {ex.root_note})",
+          lambda: ex.root_note == 0)
+    ex._prog_stop()
+    ex.prog_btn.focus_force()                      # reached with Tab
+    _run(app, 0.1)
+    ex.prog_btn.event_generate("<KeyPress-space>")
+    _run(app, 0.2)
+    check(f"the space bar on Start itself starts it on the first chord, not the second (index {ex._player and ex._player.index})",
+          lambda: ex._player is not None and ex._player.index == 0)
+    ex.prog_next_btn.focus_force()
+    _run(app, 0.1)
+    ex.prog_next_btn.event_generate("<KeyPress-space>")
+    _run(app, 0.3)
+    check(f"the space bar on Next moves one chord on, not two (index {ex._player and ex._player.index})",
+          lambda: ex._player.index == 1)
+    app.root.focus_force()
+    while ex.root_note != 7:                       # on G, as the checks below expect
+        ex._prog_next()
+    text = []
+    for name in ("Minor  i - VI - III - VII", "I - IV - V - I in C", "A name far too long for the line it is shown on"):
+        ex.progression = Progression(name, PRESETS[4].steps, mode="seconds")
+        ex._prog_show_idle()
+        text.append(ex.prog_label.cget("text"))
+    ex.progression = manual
+    check(f"the PROG line's text fits its width of {ex.prog_label.cget('width')} characters ({max(map(len, text))} at most)",
+          lambda: max(map(len, text)) <= ex.prog_label.cget("width") and all(t.endswith("chords, seconds)") for t in text))
     ex._set_drone(False)
     check("switching the drone off stops the progression", lambda: ex._player is None)
     ex.save_settings()
     check("save_settings keeps the progression and the key",
           lambda: app.settings["exerciser_settings"]["progression"]["name"] == "manual"
           and app.settings["exerciser_settings"]["advance_key"] == "space")
+
+    # ---- the spectrum is of the microphone, at the microphone's rate ----
+    # 2026-12-28: it was scaled by the drone's output rate. The two differ only
+    # where the mic refuses 44.1 kHz (a 16 kHz headset on a Mac).
+    was = ex.engine.in_sr, ex.visualizer_mode.get()
+    ex.visualizer_mode.set("Spectrum")
+    ex._on_visualizer_mode_changed()
+    ex.engine.in_sr = 16000
+    ex.engine._lissajous_mic = np.sin(2 * np.pi * 440.0 * np.arange(4096) / 16000.0).astype(np.float32)
+    ex._draw_spectrum()
+    tops = [ex.scope.coords(r)[1] for r, _cap in ex._spectrum_items]
+    bar = min(range(len(tops)), key=tops.__getitem__)
+    shown = 60.0 * (4000.0 / 60.0) ** ((bar + 0.5) / len(tops))
+    check(f"440 Hz from a 16 kHz microphone stands at 440 Hz in the spectrum (tallest bar at {shown:.0f} Hz)",
+          lambda: 380 < shown < 510)
+    ex.engine._lissajous_mic = np.sin(2 * np.pi * 440.0 * np.arange(4096) / 16000.0).astype(np.float32)
+    _bars, centroid = ex._garden_spectrum(ex.engine._lissajous_mic)
+    check(f"... and the garden's tone colour is read at 440 Hz too ({centroid:.0f})", lambda: 380 < centroid < 510)
+    ex.engine.in_sr = was[0]
+    ex.visualizer_mode.set(was[1])
+    ex._on_visualizer_mode_changed()
+
+    # ---- a sample drone through speakers says that it hears itself ----
+    ex.engine.set_drone(on=True)
+    ex.drone_on, ex.drone_type, ex.engine.drone_type = True, "sample", "sample"
+    ex.monitoring.set("speakers")
+    ex.engine.monitoring = "speakers"
+    ex._update_bleed_status()
+    said = ex.drone_status.cget("text")
+    ex.monitoring.set("headphones")
+    ex.engine.monitoring = "headphones"
+    ex._update_bleed_status()
+    check(f"a sample drone in Speakers mode says to use headphones ({said!r}), in Headphones mode it does not",
+          lambda: "headphones" in said and ex.drone_status.cget("text") == "Playing")
+    ex.drone_type = ex.engine.drone_type = "rich"
+    ex.engine._rebuild_oscillators()
+    ex.engine.set_drone(on=False)
+    ex.drone_on = False
+
+    # ---- one bad frame does not end the readings ----
+    real_pitch, calls = ex.engine.get_pitch, []
+
+    def bad_pitch():
+        calls.append(1)
+        raise RuntimeError("planted")
+    ex.engine.get_pitch = bad_pitch
+    n_err = len(tk_errors)
+    _run(app, 0.6)
+    ex.engine.get_pitch = real_pitch
+    check(f"an error in the analysis is reported once and the analysis goes on ({len(calls)} passes, "
+          f"{len(tk_errors) - n_err} report(s))", lambda: len(calls) > 2 and len(tk_errors) - n_err == 1)
+    del tk_errors[n_err:]
+
+    # ---- a chosen microphone that would not open ----
+    ex.engine.input_note = "busy"
+    app.settings["audio_input_device_name"] = "USB Mic"
+    ex._update_mic_status()
+    check(f"the MIC line says which microphone would not open ({ex._mic_state})",
+          lambda: ex._mic_state[0] == "amber" and "USB Mic would not open" in ex._mic_state[1])
+    ex.engine.input_note = None
+    app.settings["audio_input_device_name"] = None
+
+    # ---- the recording dialog ----
+    app.root.geometry("+200+120")
+    _run(app, 0.3)
+    dlg = ev_mod.RecordSampleDialog(app.root, ex.engine)
+    _run(app, 0.3)
+    check("the recording dialog opens over the app, not at the screen's corner",
+          lambda: dlg.winfo_rootx() >= app.root.winfo_rootx() and dlg.winfo_rooty() >= app.root.winfo_rooty())
+    dlg._on_cancel()
+    app.root.geometry("+0+0")
+    _run(app, 0.2)
 
     # ---- Refresh Devices: PortAudio lists devices once, when it starts ----
     # The rescan is the test's own (no suite re-initialises the real

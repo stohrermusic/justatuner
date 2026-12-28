@@ -125,11 +125,37 @@ test("top-level None exerciser_settings -> default dict",
 test("tuner_settings decoded to int 5 -> default dict",
      err is None and s["tuner_settings"] == DEFAULTS_SNAPSHOT["tuner_settings"])
 
-# Current behaviour: None inside a nested dict is a stored value and survives.
 write_raw(json.dumps({"tuner_settings": {"stripe_color": None, "sensitivity": None}}))
 s, err = safe_load()
-test("nested None stripe_color/sensitivity kept as None (documented behaviour)",
-     err is None and s["tuner_settings"]["stripe_color"] is None and s["tuner_settings"]["sensitivity"] is None)
+test("nested None stripe_color/sensitivity -> their defaults",
+     err is None and s["tuner_settings"] == DEFAULTS_SNAPSHOT["tuner_settings"])
+
+# 2026-12-28: values of the wrong kind reached the widgets, and most of these
+# stopped the app from starting.
+BAD = {
+    "tuner_settings": {"faceplate_color": "blue", "stripe_color": 5, "ring_brightness": "x", "octave_boost": None,
+                       "show_fps": "yes", "transposition": [1], "sensitivity": 900, "overall_brightness": True,
+                       "fps": 60, "waveform": {}},
+    "exerciser_settings": {"root_note": None, "octave": 9, "drone_volume": "loud", "scope_trails": [1],
+                           "scope_thickness": "x", "scope_points": "abc", "progression": "abc", "advance_key": 3,
+                           "drone_voicing": ["major"], "last_sample_path": 7, "show_et_diff": "no"},
+    "audio_input_device": "x", "audio_input_device_name": 5, "audio_output_device_name": 5, "active_tab": 3,
+}
+write_raw(json.dumps(BAD))
+s, err = safe_load()
+wrong = []
+if s:
+    for k, v in BAD.items():
+        for name, got, want in ([(sk, s[k][sk], DEFAULTS_SNAPSHOT[k][sk]) for sk in v] if isinstance(v, dict)
+                                else [(k, s[k], DEFAULTS_SNAPSHOT[k])]):
+            if got != want:
+                wrong.append(f"{name}={got!r}")
+test(f"26 values of the wrong kind or out of range -> their defaults (kept: {wrong or 'none'})", err is None and not wrong)
+write_raw('{"exerciser_settings": {"drone_volume": 1e999, "root_note": NaN, "octave": 4.0}}')
+s, err = safe_load()
+test("infinite volume and NaN root -> defaults; octave 4.0 read as 4",
+     err is None and s["exerciser_settings"]["drone_volume"] == 0.3 and s["exerciser_settings"]["root_note"] == 0
+     and s["exerciser_settings"]["octave"] == 4)
 
 for label, raw in [("corrupt JSON '{\"tuner_settings\": {'", '{"tuner_settings": {'),
                    ("JSON list [1, 2, 3]", "[1, 2, 3]"),
@@ -139,6 +165,15 @@ for label, raw in [("corrupt JSON '{\"tuner_settings\": {'", '{"tuner_settings":
     s, err = safe_load()
     test(f"{label}: defaults, no exception (got {type(err).__name__ if err else 'none'})",
          err is None and s == DEFAULTS_SNAPSHOT)
+    kept = os.path.join(TMP, "app_settings.damaged.json")
+    same = os.path.exists(kept) and open(kept, "rb").read() == (raw if isinstance(raw, bytes) else raw.encode())
+    test("    the damaged file is kept beside it, and the app has something to say about it",
+         same and "app_settings.damaged.json" in (getattr(config, "load_problem", None) or ""))
+    if os.path.exists(kept):
+        os.remove(kept)
+write_raw("{}")
+safe_load()
+test("a good file: nothing to say", getattr(config, "load_problem", "?") is None)
 clear_file()
 
 saved_path = config.SETTINGS_FILE
@@ -159,17 +194,45 @@ test("save failure logged 'Could not save settings'",
 config.SETTINGS_FILE = saved_path
 
 
-def changed(v):
+# A crash or a full disk half way through a save must leave the old file whole.
+config.save_settings(DEFAULTS_SNAPSHOT)
+before = open(config.SETTINGS_FILE, "rb").read()
+half = copy.deepcopy(DEFAULTS_SNAPSHOT)
+half["active_tab"] = {1, 2}                       # JSON cannot hold a set: fails part way through
+try:
+    r, err = config.save_settings(half), None
+except Exception as e:  # noqa: BLE001
+    r, err = None, e
+test(f"a save that fails returns False, never raises (got {r}, {type(err).__name__ if err else 'no exception'})",
+     r is False and err is None)
+test("... and the settings file is as it was", open(config.SETTINGS_FILE, "rb").read() == before)
+real_replace = os.replace
+
+
+def no_replace(*a):
+    raise OSError("disk full")
+
+
+os.replace = no_replace
+r = config.save_settings({"active_tab": "exerciser"})
+os.replace = real_replace
+test("a disk error at the last step: False, the old file whole, no temporary file left",
+     r is False and open(config.SETTINGS_FILE, "rb").read() == before
+     and not [f for f in os.listdir(TMP) if f.endswith(".tmp")])
+
+
+def changed(k, v):
     if isinstance(v, bool):
         return not v
     if isinstance(v, (int, float)):
-        return v + 1
+        step = 0.1 if isinstance(v, float) else 1
+        return v - step if v >= 100 and k != "scope_points" and k != "reference_pitch" else v + step
     if isinstance(v, str):
-        return v + "_x"
-    return "set"  # None defaults
+        return "#123456" if v.startswith("#") else v + "_x"
+    return {"progression": {"name": "x"}, "audio_input_device": 3, "audio_output_device": 4}.get(k, "set")
 
 
-every = {k: ({sk: changed(sv) for sk, sv in v.items()} if isinstance(v, dict) else changed(v))
+every = {k: ({sk: changed(sk, sv) for sk, sv in v.items()} if isinstance(v, dict) else changed(k, v))
          for k, v in DEFAULTS_SNAPSHOT.items()}
 leaves_differ = all(
     (all(every[k][sk] != sv for sk, sv in v.items()) if isinstance(v, dict) else every[k] != v)

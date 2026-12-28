@@ -173,8 +173,11 @@ def measure(input_device=None, output_device=None):
             last_err = e
             recorded = None
     if recorded is None:
-        res.message = f"Could not open a full-duplex stream: {last_err}"
-        _log.warning("Latency test: %s", res.message)
+        res.message = (
+            "This microphone and the speakers could not be opened together, so the "
+            "delay can't be measured. Choose another input device and try again.")
+        _log.warning("Latency test: could not open a full-duplex stream (in %r, out %r): %s",
+                     res.input_name, res.output_name, last_err)
         return res
 
     rec = recorded[:, 0].astype(np.float64)

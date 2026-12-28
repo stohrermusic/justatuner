@@ -100,7 +100,11 @@ def analyze_interval(played_freq, root_freq):
             diff -= 1200
         elif diff < -600:
             diff += 1200
-        if abs(diff) < abs(best_diff):
+        # Strictly closer, by more than rounding: Unison and Octave are the
+        # same place on this circle, and their two differences can disagree in
+        # the last digit. Unison is first in the table and keeps a tie; without
+        # the margin +5 c read "Octave" and 0 c "Unison" (2026-12-28).
+        if abs(diff) < abs(best_diff) - 1e-6:
             best_diff = diff
             best = iv
 

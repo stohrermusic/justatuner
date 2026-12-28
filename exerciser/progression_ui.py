@@ -112,6 +112,7 @@ class ProgressionDialog(tk.Toplevel):
         tk.Button(row, text="Save", width=8, command=self._save).pack(side="left", padx=(6, 0))
         tk.Button(row, text="Delete", width=8, command=self._delete).pack(side="left", padx=(6, 0))
         tk.Button(row, text="Close", width=8, command=self.destroy).pack(side="right")
+        self.bind("<Escape>", self._on_escape)
 
     # ---- helpers ----
 
@@ -153,6 +154,16 @@ class ProgressionDialog(tk.Toplevel):
         self._show_key()
         self.bind("<KeyPress>", self._on_key_captured)
         self.focus_set()
+
+    def _on_escape(self, event=None):
+        """Escape gives up choosing a key (it used to become the key), or
+        closes the dialog."""
+        if self._capturing:
+            self.unbind("<KeyPress>")
+            self._capturing = False
+            self._show_key()
+        else:
+            self.destroy()
 
     def _on_key_captured(self, event):
         self.unbind("<KeyPress>")
@@ -212,7 +223,11 @@ class ProgressionDialog(tk.Toplevel):
         if len(self.saved) == before:
             self.status.config(text=f"'{name}' is not a saved progression (presets can't be deleted)")
             return
-        save_progressions(self.config_dir, self.saved)
+        try:
+            save_progressions(self.config_dir, self.saved)
+        except OSError as e:
+            self.status.config(text=f"could not save: {e}")
+            return
         self._fill_pick()
         self.pick_var.set("")
         self.status.config(text=f"deleted '{name}'")

@@ -28,6 +28,7 @@ if not hasattr(builtins, "_"):
     builtins._ = lambda s: s
 
 
+import config as config_module  # noqa: E402
 from config import (  # noqa: E402
     APP_NAME, APP_VERSION, load_settings, save_settings,
     setup_logging, get_log_file,
@@ -121,6 +122,11 @@ class JustATunerApp:
 
         if autostart:
             self._on_tab_changed()
+            if config_module.load_problem:
+                self.root.after(500, self._show_load_problem, config_module.load_problem)
+
+    def _show_load_problem(self, text):
+        messagebox.showwarning("Settings", text, parent=self.root)
 
     def run(self):
         self.root.mainloop()
@@ -182,6 +188,15 @@ class JustATunerApp:
             return
         self._active_tab_id = current
         is_tuner = current == str(self.tuner_frame)
+
+        if self._latency_busy:
+            # The latency test has the microphone. Its end comes back here
+            # and starts whichever tab is in front by then.
+            self.tuner.stop()
+            self.exerciser.stop()
+            self.settings["active_tab"] = "tuner" if is_tuner else "exerciser"
+            self._rebuild_menubar(is_tuner)
+            return
 
         # Stop the inactive engine first to release the mic, THEN start
         # the new one. The other order risks two streams briefly fighting
@@ -363,6 +378,11 @@ class JustATunerApp:
             finish()
 
         def run():
+            if self._latency_busy:
+                # The dialog was closed during a test and opened again: one
+                # measurement at a time, or each hears the other's chirps.
+                result_var.set("The last test is still finishing. Try again in a moment.")
+                return
             run_btn.configure(state="disabled")
             result_var.set("Listening\u2026")
             self._latency_busy = True       # no device rescan under the measurement's stream

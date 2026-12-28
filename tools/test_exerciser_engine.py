@@ -132,6 +132,15 @@ test("two octaves up: octave_shift 2, Unison at 0 c",
 r = analyze_interval(root * 2 ** (1195 / 1200), root)
 test(f"1195 c (a flat octave) reads -5 c from Unison, not Major 7th (got {r['interval']['name']} {r['cents_off']:+.1f})",
      r["interval"]["name"] == "Unison" and abs(r["cents_off"] + 5) < 0.01)
+names = []
+for base in (root, 220.0, 261.6255653, 311.1269837):
+    for octave in (0.5, 1, 2, 4):
+        for c in (-30, -5, -0.01, 0.0, 0.01, 0.1, 5, 30):
+            r = analyze_interval(base * octave * 2 ** (c / 1200), base)
+            if r["interval"]["name"] != "Unison" or abs(r["cents_off"] - c) > 1e-6:
+                names.append(f"{octave}x {c:+g} c: {r['interval']['name']} {r['cents_off']:+.2f}")
+test(f"a hair either side of the root or its octaves is still Unison ({len(names)} of 128 not"
+     f"{': ' + names[0] if names else ''})", not names)
 test("non-positive frequencies return None", analyze_interval(0, root) is None and analyze_interval(440, -1) is None)
 
 rt = all(freq_to_note_name(note_freq(i, o)) == (NOTE_NAMES[i], o)
@@ -153,8 +162,10 @@ counts = {}
 for voicing in ("root", "fifth", "major", "minor"):
     e.set_drone(voicing=voicing, dtype="rich")
     counts[voicing] = len(e._osc_freqs)
-test(f"rich voicings: 8 partials per voice, fundamental plus harmonics 2-8 ({counts})",
-     counts == {"root": 8, "fifth": 16, "major": 24, "minor": 24})
+# 8 per voice, those that voices share counted once: 2 of the fifth's 16
+# (3f and 6f), 4 of the major triad's 24, 3 of the minor's.
+test(f"rich voicings: harmonics 1-8 of each voice, a shared one once ({counts})",
+     counts == {"root": 8, "fifth": 14, "major": 20, "minor": 21})
 e.set_drone(voicing="major", dtype="sine")
 test("sine major: three voices at 1, 5/4, 3/2 of the root",
      [round(f / e.drone_freq, 4) for f, _ in e._osc_freqs] == [1.0, 1.25, 1.5])
@@ -319,6 +330,8 @@ class FakeSD:
         self.opened.append(st)
         return st
 
+    InputStream = OutputStream
+
     def devices(self):
         return [st.device for st in self.opened]
 
@@ -390,6 +403,32 @@ try:
     getattr(e, "set_output_device", lambda d: None)(4)
     test(f"picking a device while running closes the old output and opens the new one ({fake.devices()})",
          fake.devices() == [None, 4] and first.closed)
+
+    # The microphone falls back the same way (2026-12-28: it kept trying the
+    # chosen device every 3 s and nothing else, so "No input" for good).
+    def in_engine(fake, device=None):
+        eng = AudioEngine()
+        eng._start_output_stream = lambda: None
+        eng_mod.sd = fake
+        eng._input_device = device
+        eng.running = True
+        eng._start_input_stream()
+        return eng
+
+    fake = FakeSD(refuse={7})
+    e = in_engine(fake, device=7)
+    test(f"a chosen microphone that will not open: the system default is used (opened {fake.devices()})",
+         fake.devices() == [None] and e.input_open() and e.input_error is None)
+    test("... and the engine says why the chosen one is not in use",
+         "unavailable" in (getattr(e, "input_note", None) or ""))
+    fake = FakeSD(refuse={7, None})
+    e = in_engine(fake, device=7)
+    test("no microphone at all: the reason is kept", not e.input_open() and "unavailable" in (e.input_error or ""))
+    fake.refuse.clear()
+    e._last_input_attempt = time.monotonic() - 10.0
+    e.get_pitch()
+    test("... and the chosen one opens at the next look once it is back",
+         fake.devices() == [7] and e.input_error is None and getattr(e, "input_note", "?") is None)
 
     # The output callback is what proves the stream alive.
     e._last_output_time = 0.0

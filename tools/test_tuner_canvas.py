@@ -421,6 +421,32 @@ def main():
         assert "no microphone" in v0._tuner_canvas.itemcget(items[0], "text")
     check("no-mic: 'Audio error' stays on the canvas after a rebuild", no_mic_error_survives_rebuild)
     check("no-mic: MIC lamp dark", lambda: v0._tuner_mic_state[0] == "dark")
+    # The microphone comes back: until 2026-12-28 nothing here tried again.
+    del v0._tuner_engine.start
+    v0._tuner_engine.synthetic_hz = 440.0
+    tv.MIC_RETRY_MS, was_ms = 200, getattr(tv, "MIC_RETRY_MS", None)
+    if hasattr(v0, "_tuner_arm_retry"):
+        v0._tuner_arm_retry()
+    app0.root.after(700, app0.root.quit)
+    app0.root.mainloop()
+    check("no-mic: when the microphone is back the tuner starts by itself, and the error is gone",
+          lambda: v0._tuner_running and v0._tuner_canvas.find_withtag("error") == ())
+    v0._tuner_engine.last_error = "Audio stream lost: planted"        # it dies while running
+    app0.root.after(1500, app0.root.quit)
+    app0.root.mainloop()
+    check("a stream that dies while running is started again too",
+          lambda: v0._tuner_running and v0._tuner_error_state is None and v0._tuner_mic_state[0] == "green")
+    tv.MIC_RETRY_MS = 200
+    v0._tuner_engine.start = lambda device=None: (False, "no microphone (test)")
+    v0.stop()
+    v0.start()
+    v0.stop()
+    del v0._tuner_engine.start
+    app0.root.after(600, app0.root.quit)
+    app0.root.mainloop()
+    check("... but not once the tab has been left", lambda: not v0._tuner_running)
+    if was_ms is not None:
+        tv.MIC_RETRY_MS = was_ms
     app0.root.destroy()
 
     # ---- pass 1: canvas ---------------------------------------------
@@ -476,6 +502,27 @@ def main():
         assert r.magnitudes[9] > 0.5, r.magnitudes
         assert abs(r.cents_errors[9]) < 0.2, r.cents_errors[9]
     check("engine reads A at 0 cents through the live path", engine_result_is_a_in_tune)
+
+    # Low notes: the wheels next to the note tie with it (2026-12-28: an
+    # in-tune F2 read "E3 +100c"). With the frame rate shown for more than 300
+    # frames too: that used to add a broken entry to a log file every 300.
+    import tempfile
+    log = [os.path.join(d, "tuner_perf.log") for d in (tempfile.gettempdir(), os.path.dirname(os.path.abspath(__file__)))]
+    size = [os.path.getsize(p) if os.path.exists(p) else 0 for p in log]
+    view._tuner_show_fps.set(True)
+    low = []
+    for hz, want in ((87.31, "F"), (110.0, "A"), (73.42, "D"), (98.0, "G")):
+        eng.synthetic_hz = hz
+        _run_frames(app, view, seconds=1.6, min_frames=0)
+        note, _c, raw = _readout(view)
+        low.append((want, note, raw))
+    check(f"low notes are named: {low}",
+          lambda: all(n.rstrip("0123456789") == w and "IN TUNE" in raw for w, n, raw in low))
+    check("showing the frame rate writes no file",
+          lambda: [os.path.getsize(p) if os.path.exists(p) else 0 for p in log] == size)
+    view._tuner_show_fps.set(False)
+    eng.synthetic_hz = 440.0
+    _run_frames(app, view, seconds=0.6, min_frames=0)
 
     def canvas_sharp_right():
         t = _canvas_travel(app, view, 20.0, 20.0 + PHASE_STEP)

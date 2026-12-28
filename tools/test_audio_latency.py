@@ -201,8 +201,8 @@ test(f"44100 refused, defaults 44100 -> 48000 still tried last (got {r.sample_ra
 
 r = run(FakeSD(refuse_rates=(44100, 48000, 16000), default_rate=16000))
 test("all rates refused: ok False", r.ok is False)
-test(f"all rates refused: message starts 'Could not open a full-duplex stream' (got {r.message!r})",
-     r.message.startswith("Could not open a full-duplex stream"))
+test(f"all rates refused: said in plain words, no error code (got {r.message!r})",
+     "could not be opened together" in r.message and "Invalid sample rate" not in r.message)
 test("all rates refused: sample_rate None", r.sample_rate is None)
 
 # ============================================

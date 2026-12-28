@@ -27,9 +27,10 @@ SECTIONS = [
         "for low bari notes and high soprano notes without changing "
         "anything.",
         "",
-        "Read the strobe like this: locked = perfectly in tune. "
-        "Drifting one stripe per second ≈ 1 cent off. The faster the "
-        "drift, the further out of tune.",
+        "Read the strobe like this: locked = perfectly in tune. The "
+        "faster the drift, the further out of tune. High notes drift "
+        "faster than low ones for the same error: one stripe per second "
+        "on the lit ring is about 4 cents at A4, 2 at A5 and 8 at A3.",
         "",
         "Controls:",
         "  • SENS: input sensitivity. Raise it if a faint note isn't "
@@ -43,10 +44,9 @@ SECTIONS = [
         "  • KEY: transposition. Pick your horn's key and the wheel "
         "labels switch to written pitch (e.g. tenor in B♭ shows D "
         "when you play concert C).",
-        "  • NOTE bias (per-wheel): shifts individual pitch classes a "
-        "few cents for systematic intonation adjustments.",
-        "  • OCT bias (per-ring): shifts each octave's reference, "
-        "useful when an instrument's octaves drift.",
+        "  • NOTE and OCT (under BIAS): how much brighter the played "
+        "note's wheel and the played octave's ring are than the rest. "
+        "They change the picture only, never the tuning.",
         "",
         "Tip: the VU meter on the right shows the closest pitch class "
         "and how flat / sharp you are. Use it for quick check-ins; "
@@ -86,7 +86,7 @@ SECTIONS = [
         "Transpose: same as the tuner — shifts the note labels to "
         "match your horn's key.",
         "",
-        "Visualizers (Options > Visualizer > Mode): six ways to see "
+        "Visualizers (Exerciser Options > Visualizer > Mode): six ways to see "
         "what's happening on the round green CRT:",
         "  • Lissajous (default) — interference between your note and "
         "the drone. A stable shape = the ratio is locked. A spinning "
@@ -157,7 +157,9 @@ SECTIONS = [
         "progression first sounds each chord once while the app listens "
         "to the room, a few seconds per chord, then plays through with "
         "no further pauses. Stay quiet during that part. A chord the "
-        "app has already heard in this session needs no second listen.",
+        "app has already heard in this session needs no second listen. "
+        "If a sound device changes while it plays, the app listens again "
+        "and goes on from the chord it was on.",
     ]),
     ("General", [
         "Only one tab uses the microphone at a time. Switching tabs "

@@ -326,6 +326,45 @@ test("synthetic_hz defaults to None (never set in normal use)", eng2.synthetic_h
 
 
 # ============================================
+# WHICH NOTE THE READOUT NAMES (2026-12-28)
+# ============================================
+# Below about C4 a semitone is narrower than one or two FFT bins, so the
+# wheels next to the played note measure the same peak and tie with it. The
+# readout took the first loudest wheel: an in-tune F2 was named "E3 +100c".
+print("\n--- Which note is named ---")
+NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+TONES = {"pure": [1], "strong fundamental": [1, .5, .3, .2], "octave partial stronger": [.5, 1, .4, .3],
+         "fundamental + octave at -6 dB": [1, .5], "strong third and fifth partials": [1, .5, .9, .3, .7]}
+rng = np.random.default_rng(1)
+
+
+def named(midi, off_c, partials):
+    f = 440.0 * 2 ** ((midi - 69 + off_c / 100.0) / 12)
+    t = np.arange(FFT_SIZE) / SAMPLE_RATE
+    x = sum(a * np.sin(2 * np.pi * f * (i + 1) * t) for i, a in enumerate(partials))
+    r = TunerEngine().analyze_buffer((0.2 * x / max(partials) + 0.0005 * rng.standard_normal(FFT_SIZE)).astype(np.float32))
+    pc = getattr(r, "note_pc", int(np.argmax(r.magnitudes)))
+    return pc, r.cents_errors[pc]
+
+
+for tone, partials in TONES.items():
+    wrong, off = [], []
+    # A third harmonic nearly as loud as the note is a fair reading of its own
+    # in the bass (4 of 208 there named the fifth or the third above; 34 before).
+    low = 45 if tone.startswith("strong third") else 33
+    for midi in range(low, 85):                     # A1 (A2) to C6
+        for off_c in (0.0, -20.0, 20.0, 40.0):
+            pc, c = named(midi, off_c, partials)
+            if pc != midi % 12:
+                wrong.append(f"{NAMES[midi % 12]}{midi // 12 - 1} {off_c:+.0f}c as {NAMES[pc]}")
+            else:
+                off.append(abs(c - off_c))
+    test(f"{tone}: every note {'A1' if low == 33 else 'A2'}-C6 named, in tune, 20 c flat, 20 and 40 c sharp "
+         f"({len(wrong)} of {4 * (85 - low)} wrong{': ' + ', '.join(wrong[:4]) if wrong else ''}; "
+         f"cents within {max(off):.1f})", not wrong and max(off) < 5.0)
+
+
+# ============================================
 # RESULT STRUCTURE / BASICS
 # ============================================
 print("\n--- Basics ---")
@@ -337,6 +376,7 @@ test("A4's brightest ring is octave 4",
      int(np.argmax(r.ring_magnitudes[9])) == 4 - MIN_OCTAVE)
 r0 = TunerEngine().analyze_buffer(np.zeros(FFT_SIZE, dtype=np.float32))
 test("silence lights nothing", not any(r0.active) and max(r0.magnitudes) == 0.0)
+test("silence names no note", getattr(r0, "note_pc", None) == -1)
 test("math.log2 on cents is finite for every wheel", all(math.isfinite(c) for c in r.cents_errors))
 
 

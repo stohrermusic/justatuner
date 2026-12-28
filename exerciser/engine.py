@@ -88,6 +88,9 @@ VOICING_SYMBOLS = {
 # Crossfade from the old chord to the new one over this much of the first
 # output block, so a change doesn't click (the phases restart at zero).
 CHORD_XFADE_FRAMES = 1024
+# The shortest sample worth looping: a single-cycle waveform is fine, a file
+# with nothing in it stopped the sound output (2026-12-28).
+MIN_SAMPLE_FRAMES = 64
 
 # Instrument presets: (fmin, fmax, yin_threshold, confidence_threshold, description)
 INSTRUMENT_PRESETS = {
@@ -130,6 +133,8 @@ class AudioEngine:
         self._input_device = None  # None = system default
         # Why the mic isn't delivering, for the UI (None = healthy).
         self.input_error = None
+        self.input_note = None          # the chosen device would not open: on the default instead
+        self._input_logged = None       # last open failure logged (once per distinct failure)
         self._last_input_time = 0.0     # monotonic time of last input callback
         self._last_input_attempt = 0.0  # monotonic time of last open attempt
         self._last_nonzero_time = 0.0   # monotonic time of last non-zero sample
@@ -163,14 +168,21 @@ class AudioEngine:
         self._bleed_tref = 0.0
         self._bleed_last_pitch_t = 0.0
         self._bleed_freqs = None      # partials the current gains belong to
+        self._bleed_units = None      # what the synth gives each of them at full volume
+        self._bleed_level = 0.0       # drone volume the current gains (and observations) stand for
+        self._bleed_hold = 0.0        # input time before which a volume change is still arriving
+        self._bleed_seen_t = 0.0      # input time of the last buffer _cancel_drone looked at
         self._bleed_epoch = None      # output epoch those gains were fitted against
         # The room: per partial frequency heard this session, its amplitude
-        # and phase relative to the output's own phase, so a chord heard once
+        # per unit of what the synth put out and its phase relative to the
+        # output's own phase, so it holds at any volume and in any chord or
+        # sound that has that partial. A chord heard once
         # needs no second listen (the progression pre-calibrates every chord
         # once). Cleared whenever a stream reopens: the two streams' clocks
         # then start at a new unknown offset. _room_ppm is the mic-vs-speaker
         # clock difference, one number for the session.
         self._room = {}               # round(f, 3) -> (amp, psi, t_cal)
+        self.room_number = 0          # goes up each time the room is forgotten
         self._room_ppm = 0.0
         self.buffer_lock = threading.Lock()
         self.buffer_ready = False
@@ -266,8 +278,11 @@ class AudioEngine:
         self._push_input(block)
 
     def _start_input_stream(self):
-        """Start (or restart) the input stream."""
-        self._room = {}               # new stream, new clock offset: the room is unknown again
+        """Start (or restart) the input stream on the chosen device; if that
+        one will not open (in use, unplugged since it was picked), on the
+        system default, with the reason kept in input_note, as the output
+        does. With no microphone at all the reason is in input_error."""
+        self._forget_room()           # new stream, new clock offset: the room is unknown again
         self._gate.reset()
         if self.synthetic_hz:
             self._input_stream = None
@@ -284,29 +299,44 @@ class AudioEngine:
 
         now = time.monotonic()
         self._last_input_attempt = now
-        try:
-            self._input_stream, self.in_sr = open_input_stream(
-                sd, self._input_device, SAMPLE_RATE,
-                channels=1,
-                blocksize=INPUT_BLOCK,
-                dtype="float32",
-                callback=self._input_callback,
-            )
-            self._input_stream.start()
+        self.input_note = None
+        candidates = [self._input_device] if self._input_device is None else [self._input_device, None]
+        failure = None
+        for device in candidates:
+            stream = None
+            try:
+                stream, rate = open_input_stream(
+                    sd, device, SAMPLE_RATE,
+                    channels=1,
+                    blocksize=INPUT_BLOCK,
+                    dtype="float32",
+                    callback=self._input_callback,
+                )
+                stream.start()
+            except Exception as e:
+                failure = str(e).strip() or type(e).__name__
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                if (device, failure) != self._input_logged:
+                    # Log each distinct failure once, not once per retry.
+                    _log.warning("Could not open microphone (device %r): %s",
+                                 device if device is not None else "default", failure)
+                    self._input_logged = (device, failure)
+                if device is not None:
+                    self.input_note = failure
+                continue
+            self._input_stream, self.in_sr = stream, rate
             self._last_input_time = now
             self._last_nonzero_time = now
             if self.input_error:
                 _log.warning("Microphone recovered (device %r, %d Hz)",
-                             self._input_device, self.in_sr)
+                             device if device is not None else "default", self.in_sr)
             self.input_error = None
-        except Exception as e:
-            self._input_stream = None
-            msg = str(e).strip() or type(e).__name__
-            if msg != self.input_error:
-                # Log each distinct failure once, not once per retry.
-                _log.warning("Could not open microphone (device %r): %s",
-                             self._input_device, msg)
-            self.input_error = msg
+            return
+        self.input_error = failure
 
     def _start_output_stream(self):
         """Start the output stream on the chosen device; if that one will not
@@ -382,7 +412,7 @@ class AudioEngine:
         """A new output stream starts at an unknown offset from the mic's
         clock: what was learned about the room is void, and a sounding drone
         is listened to again."""
-        self._room = {}
+        self._forget_room()
         if self.drone_on:
             self._bleed_gain = None       # stale: not to be banked by the reset
             self._bleed_reset()
@@ -456,8 +486,7 @@ class AudioEngine:
         switch or app close still completes. Mirrors TunerEngine.stop().
         """
         self.running = False
-        self._room = {}
-        self._bleed_state = "idle"
+        self._forget_room()
         if self._input_stream is not None:
             try:
                 self._input_stream.stop()
@@ -514,6 +543,8 @@ class AudioEngine:
             self.drone_type = dtype
             rebuild = True
         if volume is not None:
+            if volume != self.drone_volume and self.drone_on:
+                self._bleed_volume_changed(volume)
             self.drone_volume = volume
             if self.drone_on:
                 self._target_amp = volume
@@ -588,7 +619,24 @@ class AudioEngine:
         if not self.drone_on or self.monitoring != MONITORING_SPEAKERS \
                 or self.drone_type == "sample" or not self._osc_freqs:
             return "off"
+        if self.drone_volume <= 0:
+            return "ready"             # nothing is sounding: nothing to listen for
         return "ready" if self._bleed_state == "ready" else "listening"
+
+    def listens_to_room(self):
+        """True when a new chord has to be heard before notes can be read
+        over it: a synth drone sounding through speakers, and a microphone."""
+        return (self.monitoring == MONITORING_SPEAKERS and self.drone_type != "sample"
+                and self.drone_volume > 0 and self.input_open() and self._output_stream is not None)
+
+    def _forget_room(self):
+        self._room = {}
+        self.room_number += 1
+        self._bleed_state = "idle"    # the current gains belong to the old room: never banked in the new
+
+    def chord_known(self, freq, voicing):
+        """True when this chord, as the drone would sound it now, needs no listen."""
+        return self.room_known([f for f, _ in self._chord_partials(freq, voicing)])
 
     def room_known(self, freqs=None):
         """True when every partial of the given (default: current) voicing
@@ -609,12 +657,31 @@ class AudioEngine:
         self._bleed_gain = None
         self._bleed_slope = None
         self._bleed_freqs = None
+        self._bleed_units = None
         self._bleed_epoch = None
+        self._bleed_level = self.drone_volume
+
+    def _bleed_volume_changed(self, volume):
+        """The drone's level at the mic follows its volume, so what was
+        learned is scaled, not learned again. Until 2026-12-28 nothing did
+        this: after a volume change the drone read as a played note for as
+        long as anyone watched (tracking stops while a pitch is read). The
+        new level takes a moment to arrive; until then no pitch is read."""
+        self._bleed_hold = self._in_total / float(self.in_sr) + BLEED_SETTLE_S
+        if volume <= 0:
+            return                     # silent: the gains keep the level they were learned at
+        if self._bleed_level > 0:
+            k = volume / self._bleed_level
+            self._bleed_obs = [(t, c * k) for t, c in self._bleed_obs]
+            if self._bleed_gain is not None:
+                self._bleed_gain = self._bleed_gain * k
+        self._bleed_level = volume
 
     def _room_store(self):
-        """Bank the current gains as room entries: amplitude and the phase
-        relative to the output's own phase (psi), per partial frequency."""
-        if self._bleed_freqs is None or self._bleed_epoch is None:
+        """Bank the current gains as room entries: amplitude per unit of the
+        synth's output and the phase relative to the output's own phase
+        (psi), per partial frequency."""
+        if self._bleed_freqs is None or self._bleed_epoch is None or self._bleed_level <= 0:
             return
         # The projection demodulates against exp(-i 2 pi f t), so for a
         # steady chord its phase is constant in time: what the epoch
@@ -623,9 +690,10 @@ class AudioEngine:
         for k, f in enumerate(self._bleed_freqs):
             g = self._bleed_gain[k]
             psi = np.angle(g) + 2 * np.pi * f * self._bleed_epoch / float(self.sr)
-            self._room[round(f, 3)] = (float(abs(g)), float(psi), float(self._bleed_tref))
+            sent = self._bleed_level * self._bleed_units[k]
+            self._room[round(f, 3)] = (float(abs(g) / sent), float(psi), float(self._bleed_tref))
 
-    def _room_derive(self, freqs, epoch, t_mid):
+    def _room_derive(self, freqs, units, epoch, t_mid):
         """Gains for a chord whose partials are all in the room, at this
         output epoch and input time, without listening."""
         k = len(freqs)
@@ -635,11 +703,12 @@ class AudioEngine:
             amp, psi, t_cal = self._room[round(f, 3)]
             slope[i] = 2 * np.pi * f * self._room_ppm * 1e-6
             phase = psi - 2 * np.pi * f * epoch / float(self.sr) + slope[i] * (t_mid - t_cal)
-            gain[i] = amp * np.exp(1j * phase)
+            gain[i] = amp * self._bleed_level * units[i] * np.exp(1j * phase)
         self._bleed_gain = gain
         self._bleed_slope = slope
         self._bleed_tref = t_mid
         self._bleed_freqs = list(freqs)
+        self._bleed_units = units
         self._bleed_epoch = epoch
 
     def _bleed_project(self, buf, t_start, freqs):
@@ -673,7 +742,15 @@ class AudioEngine:
                 or not np.allclose(syn["freqs"], freqs):
             return None                # the new chord hasn't reached the output yet
         epoch = syn["epoch"]
+        since = t_mid - self._bleed_seen_t
+        self._bleed_seen_t = t_mid
+        if t_mid < self._bleed_hold or self.drone_volume <= 0:
+            if self._bleed_state == "listen":
+                self._bleed_t0 += since    # not listening time
+            # A new volume is still on its way, or the drone is silent.
+            return None if t_mid < self._bleed_hold else buf
         c, refs = self._bleed_project(buf, t_start, freqs)
+        units = syn["amps"] / float(np.sum(syn["amps"]))
 
         if self._bleed_state == "idle":
             self._bleed_reset()
@@ -681,7 +758,7 @@ class AudioEngine:
             if t_mid - self._bleed_t0 < BLEED_SETTLE_S:
                 return None            # the old chord's tail is still arriving
             if self.room_known(freqs):
-                self._room_derive(freqs, epoch, t_mid)
+                self._room_derive(freqs, units, epoch, t_mid)
                 self._bleed_state = "ready"
             else:
                 self._bleed_state = "listen"
@@ -692,6 +769,7 @@ class AudioEngine:
                 return None
             self._bleed_fit()
             self._bleed_freqs = list(freqs)
+            self._bleed_units = units
             self._bleed_epoch = epoch
             self._room_learn_ppm()
             self._room_store()
@@ -865,21 +943,26 @@ class AudioEngine:
             sample_sr = self._drone_sample_sr
             sample_freq = self._drone_sample_freq
             phases = self._sample_phases
-        if sample is None or phases is None or len(self._osc_freqs) == 0:
+        voices = self._osc_freqs
+        if sample is None or len(sample) == 0 or phases is None or not voices:
             return np.zeros(frames, dtype=np.float64)
+        if len(phases) != len(voices):
+            # The voicing is being changed on the UI thread right now: this
+            # block starts the new voices from the top of the sample.
+            phases = np.zeros(len(voices))
 
         N = sample.shape[0]
-        amps = np.array([a for _, a in self._osc_freqs])
+        amps = np.array([a for _, a in voices])
         # Per-voice playback rate. Pitch shift = target_freq / sample_freq;
         # sample-rate ratio = sample_sr / output_sr; combined drives how
         # many sample-frames to advance per output frame.
         rates = np.array([
             (f / sample_freq) * (sample_sr / self.sr)
-            for f, _ in self._osc_freqs
+            for f, _ in voices
         ])
 
         signal = np.zeros(frames, dtype=np.float64)
-        for v in range(len(self._osc_freqs)):
+        for v in range(len(voices)):
             pos = phases[v]
             rate = rates[v]
             # Vectorized sample positions for this voice's `frames`
@@ -906,9 +989,10 @@ class AudioEngine:
             signal += amps[v] * voice
             phases[v] = (pos + rate * frames) % N
 
-        with self._sample_lock:
-            self._sample_phases = phases
-
+        # The playheads were advanced in place. Writing the array back here put
+        # the old chord's over the new chord's when the voicing changed during
+        # this block; with a shorter one the next block raised IndexError and
+        # the output stopped (2026-12-28).
         peak = max(float(np.sum(amps)), 0.01)
         return signal / peak
 
@@ -1031,6 +1115,13 @@ class AudioEngine:
         """
         sample = sample.astype(np.float32, copy=True)
         N_raw = len(sample)
+        if N_raw < MIN_SAMPLE_FRAMES:
+            raise ValueError("there is no sound in it" if N_raw == 0 else
+                             f"it is too short to loop ({N_raw} samples)")
+        if not np.isfinite(sample).all():
+            raise ValueError("it holds values that are not numbers")
+        if float(np.max(np.abs(sample))) < 0.001:
+            raise ValueError("it is silent")
 
         # ---- 1. Trim attack + release ----
         # Cut up to 200 ms from each end, but never more than 10% of
@@ -1102,26 +1193,23 @@ class AudioEngine:
             "pitch_confident": conf >= 0.15,
         }
 
+    def _chord_partials(self, f, voicing):
+        """[(frequency, amplitude), ...] of a chord on f in the current sound."""
+        voices = [(f * ratio, amp) for ratio, amp in VOICINGS.get(voicing, VOICINGS["root"])]
+        if self.drone_type in ("sine", "sample"):
+            # A sample carries its own harmonics: one playback head per
+            # voice, no harmonic bank on top (comb-filter artifacts).
+            return voices
+        osc_list = []
+        for base_f, base_a in voices:
+            osc_list.append((base_f, base_a))
+            for n in range(2, 9):
+                osc_list.append((base_f * n, base_a / (n * 1.5)))
+        return _merge_partials(osc_list)
+
     def _rebuild_oscillators(self):
         """Recalculate oscillator bank for current drone settings."""
-        f = self.drone_freq
-        voices = [(f * ratio, amp) for ratio, amp in VOICINGS.get(self.drone_voicing, VOICINGS["root"])]
-
-        osc_list = []
-        if self.drone_type == "sample":
-            # One playback head per voicing voice — the sample already
-            # carries its own harmonics, so we don't stack a harmonic
-            # bank on top of it (that would just create comb-filter
-            # artifacts).
-            osc_list = voices[:]
-        elif self.drone_type == "sine":
-            osc_list = voices[:]
-        else:  # rich
-            for base_f, base_a in voices:
-                osc_list.append((base_f, base_a))
-                for n in range(2, 9):
-                    osc_list.append((base_f * n, base_a / (n * 1.5)))
-
+        osc_list = self._chord_partials(self.drone_freq, self.drone_voicing)
         self._osc_freqs = osc_list
         self._osc_phases = np.zeros(len(osc_list))
         self._synth_pending = {
@@ -1136,6 +1224,23 @@ class AudioEngine:
         with self._sample_lock:
             if self._drone_sample is not None:
                 self._sample_phases = np.zeros(len(osc_list))
+
+
+def _merge_partials(osc_list):
+    """Voices of a just chord share partials (the third harmonic of the root
+    is the second of the fifth): one oscillator each, with the amplitudes
+    added. The sound is the same, since every phase starts from zero. Listed
+    twice, a shared partial was subtracted from the microphone twice, and
+    the drone read as a played note in every rich chord (2026-12-28)."""
+    merged = []
+    for f, a in osc_list:
+        for i, (f0, a0) in enumerate(merged):
+            if math.isclose(f, f0, rel_tol=1e-9):
+                merged[i] = (f0, a0 + a)
+                break
+        else:
+            merged.append((f, a))
+    return merged
 
 
 # ----- WAV file reader -----
@@ -1193,12 +1298,17 @@ def _read_wav_file(path):
             sr = w.getframerate()
             n_frames = w.getnframes()
             raw = w.readframes(n_frames)
+        frame = max(1, samp_width * n_channels)
+        raw = raw[:len(raw) - len(raw) % frame]     # a file cut off in the middle of a frame
+    except EOFError as e:
+        raise ValueError("the file is empty or cut short") from e
     except wave.Error as e:
         found = _read_float_wav(path)
         if found is None:
             raise ValueError(f"Unsupported WAV format: {e}") from e
         data, n_channels, sr = found
         if n_channels > 1:
+            data = data[:len(data) - len(data) % n_channels]
             data = data.reshape(-1, n_channels).mean(axis=1)
         return np.clip(data, -1.0, 1.0).astype(np.float32), sr
 

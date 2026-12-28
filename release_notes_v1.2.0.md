@@ -5,12 +5,14 @@
 - Speakers or headphones. With **Speakers**, the app listens to the room for a few seconds when the drone starts, then takes the drone out of what the mic hears, so it reads you and not itself. Stay quiet while it listens. **Exerciser Options > Monitoring**
 - Choose where the drone plays, and see which device it is using under the DRONE status. If you hear nothing, look there first. **Exerciser Options > Output > Output Device**
 - A microphone that filters out held notes is flagged. A laptop's built-in mic often has noise suppression that takes a steady note for background noise; the MIC lamp now turns amber and says **filtered input**. **Help > User Guide** says how to switch it off.
-- The tuner reads low notes right. An in-tune note could read up to 15 cents off at the bottom of the range.
+- The tuner reads low notes right. An in-tune note could read up to 15 cents off at the bottom of the range, or show the name of the note next to it.
 - A sharp note drifts right and a flat note drifts left on every wheel. Some rows ran backwards.
 - The strobe runs at the frame rate you set. On Windows, 60 was really about 32.
 - The discs look solid. Room noise no longer moves the inner rings.
 - Nothing gets cut off on a laptop screen.
 - A microphone plugged in after the app started is found. **Tuner > Settings…** looks when it opens; on the drone tab, **Exerciser Options > Input > Refresh Devices**.
+- If the microphone goes away and comes back, the tuner starts again by itself.
+- A damaged settings file no longer stops the app from starting. It is kept, and the app says so.
 - The tuner no longer crashes on a high-resolution laptop display.
 - The Linux download is built for Ubuntu 24.04 and newer.
 - Bug fixes.

@@ -27,7 +27,7 @@ os.environ["JUSTATUNER_CONFIG_DIR"] = tempfile.mkdtemp(prefix="jat-cancel-test-"
 import numpy as np  # noqa: E402
 
 from exerciser.engine import (  # noqa: E402
-    AudioEngine, BLEED_LISTEN_S, BLEED_SETTLE_S, INPUT_BLOCK, OUTPUT_BLOCK,
+    AudioEngine, BLEED_LISTEN_S, BLEED_SETTLE_S, INPUT_BLOCK, OUTPUT_BLOCK, VOICINGS,
 )
 
 SR = 44100
@@ -260,6 +260,152 @@ typical = float(np.percentile(step[:OUTPUT_BLOCK - 1], 99))
 test(f"chord change: the output seam is {seam:.4f}, a normal step is {typical:.4f} (no click)", seam <= 1.5 * typical)
 test("the new chord's epoch is the output sample index of that block",
      e._synth["epoch"] == 30 * OUTPUT_BLOCK and e._synth_pending is None)
+
+# ============================================
+print("\n--- Chords: voices share partials (2026-12-28) ---")
+CHORDS = {v: 130.81 for v in VOICINGS}
+bad, worst, thirds = [], 0.0, []
+for v, f0 in list(CHORDS.items()) + [("maj7", 261.63)]:   # 261.63 * 3.75 lands on a rounding boundary
+    e = fresh()
+    e.set_drone(voicing=v, freq=f0)
+    fr = sorted(f for f, _ in e._osc_freqs)
+    if any(b - a < 1e-3 for a, b in zip(fr, fr[1:])):
+        bad.append(f"{v}: a partial is listed twice")
+    room = Room(e)
+    run(e, room, LISTEN_TOTAL)
+    r = run(e, room, 1.5)
+    n = sum(x is not None for x in r)
+    if n:
+        bad.append(f"{v} at {f0:.0f} Hz: a note read in {n}/{len(r)} frames")
+    r = [x for x in run(e, room, 1.0, player_hz=f0 * 5 / 4) if x is not None]
+    thirds.append(abs(cents(np.median(r), f0 * 5 / 4)) if r else 999.0)
+test(f"every rich chord alone through speakers reads no note ({'; '.join(bad) or 'none'})", not bad)
+test(f"a just third over every chord reads within 2 c (worst {max(thirds):.2f} c)", max(thirds) < 2.0)
+# Merging the shared partials must not change what is heard.
+e = fresh()
+e.set_drone(voicing="major")
+out = np.zeros((OUTPUT_BLOCK, 1), dtype=np.float32)
+got = []
+e._synth = None
+for _ in range(4):
+    e._output_callback(out, OUTPUT_BLOCK, None, None)
+    got.append(out[:, 0].copy())
+got = np.concatenate(got)
+t = np.arange(len(got)) / SR
+want, total = np.zeros(len(got)), 0.0
+for ratio, amp in VOICINGS["major"]:
+    for h in range(1, 9):
+        a = amp if h == 1 else amp / (h * 1.5)
+        want += a * np.sin(2 * np.pi * 130.81 * ratio * h * t)
+        total += a
+d = float(np.max(np.abs(got[1024:] - 0.3 * want[1024:] / total)))
+test(f"the chord sounds as it did: 3 voices of 8 partials each, summed (largest difference {d:.1e})", d < 1e-5)
+
+# ============================================
+print("\n--- The volume moves (2026-12-28) ---")
+for v0, v1 in ((0.3, 0.6), (0.6, 0.1), (0.05, 0.5)):
+    e = fresh()
+    e.set_drone(volume=v0)
+    room = Room(e)
+    run(e, room, LISTEN_TOTAL)
+    e.set_drone(volume=v1)
+    listening = e.bleed_status()
+    r = run(e, room, 4.0)
+    test(f"volume {v0} -> {v1}: no note read from the drone ({sum(x is not None for x in r)}/{len(r)}), no new listen",
+         all(x is None for x in r) and listening == "ready")
+    r = [x for x in run(e, room, 1.0, player_hz=130.81 * 5 / 4) if x is not None]
+    test(f"    and a just third over it reads within 2 c ({cents(np.median(r), 130.81 * 5 / 4):+.2f} c)" if r else "    no reading",
+         bool(r) and abs(cents(np.median(r), 130.81 * 5 / 4)) < 2.0)
+e = fresh()
+room = Room(e)
+run(e, room, 1.5)
+e.set_drone(volume=0.6)                         # half way through the listen
+r = run(e, room, LISTEN_TOTAL - 1.5 + BLEED_SETTLE_S + 0.2)
+test("moved during the listen: finished after the same listening time", e.bleed_status() == "ready")
+r += run(e, room, 3.0)
+test(f"    and no note read from the drone ({sum(x is not None for x in r)}/{len(r)})", all(x is None for x in r))
+e = fresh()
+e.set_drone(volume=0.0)
+room = Room(e)
+r = [x for x in run(e, room, 2.0, player_hz=196.0) if x is not None]
+test(f"volume 0: nothing to listen for, notes are read ({len(r)} readings)", len(r) > 10 and e.bleed_status() == "ready")
+e.set_drone(volume=0.3)
+test("volume up from 0: the room has to be heard", e.bleed_status() == "listening")
+r = run(e, room, LISTEN_TOTAL + 0.3)
+r = run(e, room, 3.0)
+test(f"    then the drone reads no note ({sum(x is not None for x in r)}/{len(r)})",
+     e.bleed_status() == "ready" and all(x is None for x in r))
+
+# ============================================
+print("\n--- The room holds across chords, sounds and volumes (2026-12-28) ---")
+for name, a, b in (("major -> root", dict(voicing="major"), dict(voicing="root")),
+                   ("major -> fifth", dict(voicing="major"), dict(voicing="fifth")),
+                   ("rich -> sine", dict(dtype="rich"), dict(dtype="sine")),
+                   ("major -> louder root", dict(voicing="major"), dict(voicing="root", volume=0.6))):
+    e = fresh()
+    e.set_drone(**a)
+    room = Room(e, ppm=20.0)
+    run(e, room, LISTEN_TOTAL)
+    e.set_drone(**b)
+    known = e.room_known()
+    run(e, room, BLEED_SETTLE_S + 0.3)
+    r = run(e, room, 3.0)
+    test(f"{name}: known, and no note read from the drone ({sum(x is not None for x in r)}/{len(r)})",
+         known and e.bleed_status() == "ready" and all(x is None for x in r))
+
+# ============================================
+print("\n--- A progression when the streams reopen under it (2026-12-28) ---")
+# Chords of 1.5 s, shorter than a listen: before, once the room was forgotten
+# no chord was ever heard again and the readings stayed blank.
+from exerciser.engine import VOICINGS  # noqa: E402
+from exerciser.intervals import note_freq  # noqa: E402
+from exerciser.progression import Progression, ProgressionPlayer, parse_steps  # noqa: E402
+e = fresh()
+e._output_stream = object()                     # the simulated room is the output
+e.input_open = lambda: True
+room = Room(e, ppm=20.0)
+pl = ProgressionPlayer(Progression("t", parse_steps("C | Fmaj7 | G7"), mode="seconds"), e,
+                       lambda r, v: e.set_drone(freq=note_freq(r, 3), voicing=v))
+for s in pl.prog.steps:
+    s.length = 1.5
+
+
+def play(seconds):
+    """(states seen, frames read / frames after each chord's settle) while playing."""
+    states, read, frames, false = [], 0, 0, 0
+    for _ in range(int(seconds * SR / INPUT_BLOCK)):
+        now = e._in_total / SR
+        pl.tick(now)
+        if not states or states[-1] != pl.state:
+            states.append(pl.state)
+        f = run(e, room, 1.01 * INPUT_BLOCK / SR)[-1]
+        if pl.state == "playing":
+            frames += 1
+            read += e.bleed_status() == "ready"
+            false += f is not None
+    return states, read, frames, false
+
+
+pl.start(0.0)
+states, read, frames, false = play(3 * LISTEN_TOTAL + 2.0 + 9.0)
+test(f"each chord heard, then it plays: {states}", states == ["calibrating", "countin", "playing"])
+test(f"    cancelling in {read} of {frames} frames, {false} false notes", read > 0.6 * frames and false == 0)
+e._output_reopened()
+states, read, frames, false = play(3 * LISTEN_TOTAL + 2.0 + 9.0)
+test(f"the output is reopened: listens again, once, and plays on: {states}",
+     states == ["calibrating", "countin", "playing"])
+test(f"    cancelling in {read} of {frames} frames, {false} false notes", read > 0.6 * frames and false == 0)
+unknown = []
+for dtype in ("sine", "rich"):
+    for voicing in VOICINGS:
+        for octave in (2, 3, 4, 5):
+            for pc in range(12):
+                f = note_freq(pc, octave)
+                e.set_drone(dtype=dtype, voicing=voicing, freq=f)
+                e._room = {round(x, 3): (1.0, 0.0, 0.0) for x, _ in e._osc_freqs}
+                if not e.chord_known(f, voicing):
+                    unknown.append((dtype, voicing, pc, octave))
+test(f"every chord on every root and octave is known once heard ({len(unknown)} are not)", not unknown)
 
 # ============================================
 print("\n--- Note change and sample drone ---")

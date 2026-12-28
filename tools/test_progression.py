@@ -10,7 +10,7 @@ os.environ["JUSTATUNER_CONFIG_DIR"] = tempfile.mkdtemp(prefix="jat-prog-test-")
 from exerciser.engine import VOICING_SYMBOLS  # noqa: E402
 from exerciser.progression import (  # noqa: E402
     PRESETS, Progression, ProgressionPlayer, Step, format_steps, load_progressions,
-    parse_chord, parse_steps, save_progressions,
+    parse_chord, parse_steps, progressions_path, save_progressions,
 )
 
 passed = 0
@@ -93,10 +93,34 @@ test("a bad entry is skipped, the good one loads with defaults",
 with open(os.path.join(d, "progressions.json"), "w", encoding="utf-8") as f:
     f.write("{not json")
 test("corrupt file: empty list, no exception", load_progressions(d) == [])
+kept = os.path.join(d, "progressions.damaged.json")
+test("... and it is kept, since the next Save writes over it", os.path.exists(kept))
+bad = []
+for text in ("[]", '"x"', "null", '{"progressions": 5}', '{"progressions": [1, null, {"text": 7}, {"text": "C", "bpm": 0}]}',
+             '{"progressions": [{"text": "C", "bpm": 1e999}, {"text": "C:0"}, {"text": "C", "beats_per_bar": "x"}]}'):
+    with open(progressions_path(d), "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        if load_progressions(d) != []:
+            bad.append(f"{text}: accepted")
+    except Exception as err:
+        bad.append(f"{text}: {type(err).__name__}")
+test(f"files holding something else: empty list, no exception ({'; '.join(bad) or 'none raised'})", not bad)
+bad = []
+for what, make in (("C:0", lambda: parse_steps("C:0")), ("0 bpm", lambda: Progression("t", parse_steps("C"), bpm=0)),
+                   ("0 beats", lambda: Progression("t", parse_steps("C"), beats_per_bar=0))):
+    try:
+        make()
+        bad.append(what)
+    except ValueError:
+        pass
+test(f"a chord or a tempo of zero length is refused ({bad or 'all'})", not bad)
 
 
 # ============================================
 print("\n--- Player ---")
+from exerciser.engine import VOICINGS
+from exerciser.intervals import note_freq
 
 
 class FakeEngine:
@@ -107,13 +131,34 @@ class FakeEngine:
         self.ready_after = ready_after
         self.ticks = 0
         self.known = set()
+        self.room_number = 0
+
+    def listens_to_room(self):
+        return self.monitoring == "speakers" and self.drone_type != "sample"
+
+    def sound(self, r, v):
+        """What the view's apply_chord does to the engine; a chord it reports
+        ready is one it has heard."""
+        self.chord = (note_freq(r, 3), v)
 
     def bleed_status(self):
         self.ticks += 1
-        return "ready" if self.ticks >= self.ready_after else "listening"
+        if self.ticks < self.ready_after:
+            return "listening"
+        self.known.add(self.chord)
+        return "ready"
 
-    def room_known(self, freqs):
-        return all(round(f, 3) in self.known for f in freqs)
+    def chord_known(self, base, v):
+        return (base, v) in self.known
+
+    def room_known(self, freqs):                       # what the player asked before 2026-12-28
+        return all(any(abs(f - k[0] * r * n) < 0.01 for k in self.known for r, _ in VOICINGS[k[1]] for n in range(1, 9))
+                   for f in freqs)
+
+    def forget(self):
+        self.known.clear()
+        self.room_number += 1
+        self.ticks = 0
 
 
 applied = []
@@ -148,7 +193,7 @@ test("stop", pl.state == "stopped")
 applied.clear()
 eng = FakeEngine(monitoring="speakers", ready_after=3)
 p = Progression("t", parse_steps("C | F | C | G7"), mode="seconds")
-pl = ProgressionPlayer(p, eng, lambda r, v: applied.append((r, v)))
+pl = ProgressionPlayer(p, eng, lambda r, v: (applied.append((r, v)), eng.sound(r, v)))
 pl.start(0.0)
 test("speakers: calibrating, first distinct chord sounded", pl.state == "calibrating" and applied == [(0, "major")])
 i = pl.info(0.0)
@@ -169,9 +214,32 @@ for _ in range(3):
 test("all calibrated: count-in (2 s in seconds mode)", pl.state == "countin")
 pl.tick(2.5)
 test("playing step 0 after the count-in", pl.state == "playing" and applied[-1] == (0, "major"))
+# The streams reopen (a tab switch) in the middle of it: the room is unknown.
+pl.next(3.0)
+eng.forget()
+applied.clear()
+pl.tick(3.1)
+test("the room is lost while playing: listens again, from the first chord it needs",
+     pl.state == "calibrating" and applied == [(0, "major")] and pl.info(3.1)["cal_total"] == 3)
+t = 3.2
+while pl.state == "calibrating" and t < 60:
+    pl.tick(t)
+    t += 0.1
+test("... every chord is heard, then a count-in to the chord it was on",
+     pl.state == "countin" and [a[0] for a in applied] == [0, 5, 7] and pl.info(t)["current"] == "F")
+pl.tick(t + 2.5)
+test("... and it goes on from there", pl.state == "playing" and pl.index == 1 and applied[-1] == (5, "major"))
+eng.known.clear()                                   # not known, though each was listened to in this room
+pl.tick(t + 2.55)
+test("a chord that will not stay known is not listened to twice in one room", pl.state == "playing")
+eng.forget()
+eng.ticks = -10**6                                  # an engine that will never be ready ...
+pl.tick(t + 2.6)
+eng.listens_to_room = lambda: False                 # ... because the microphone has gone
+pl.tick(t + 2.7)
+test("no microphone: it does not wait for a listen that cannot end", pl.state == "countin")
 eng2 = FakeEngine(monitoring="speakers")
-from exerciser.intervals import note_freq
-eng2.known = set(round(note_freq(r, 3) * ratio * n, 3) for r in range(12) for ratio in (1, 5 / 4, 3 / 2, 7 / 4) for n in range(1, 9))
+eng2.known = {(note_freq(r, 3), v) for r in range(12) for v in VOICINGS}
 pl2 = ProgressionPlayer(p, eng2, lambda r, v: None)
 pl2.start(0.0)
 test("speakers with every chord already in the room: no calibration", pl2.state == "countin")

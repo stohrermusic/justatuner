@@ -167,6 +167,8 @@ LOW_QUALITY_INPUT_HZ = 32000
 # An open stream that has delivered nothing but exact zeros for this long
 # is treated as "no signal" (denied mic permission, muted input).
 SILENT_WARN_S = 3.0
+# While the tab shows a microphone error it tries again this often.
+MIC_RETRY_MS = 3000
 
 # --- Sensitivity gain mapping ---
 GAIN_MIN = 0.1                   # Gain at sensitivity=0%
@@ -566,8 +568,6 @@ class TunerView:
         self._tuner_anim_id = None
         self._tuner_fps_times = []      # Timestamps for FPS measurement
         self._tuner_fps_display = None  # Canvas text id for FPS overlay
-        self._tuner_perf_log = []       # Collected perf samples for debug dump
-        self._tuner_perf_frame = 0      # Frame counter for perf logging
         self._tuner_perf_text = ""      # Latest perf text for FPS overlay
         self._tuner_use_gpu = False     # Set True if GPU renderer initializes
         self._gpu_renderer = None       # tuner_render.TunerRenderer instance
@@ -578,6 +578,7 @@ class TunerView:
         # rebuild starts with delete("all"), so the message is redrawn
         # from this state after every rebuild (see _tuner_build_wheels_canvas).
         self._tuner_error_state = None
+        self._tuner_retry_id = None     # pending automatic retry while it is set
 
     def create_tuner_tab(self, parent):
         """Build the Tuner tab UI."""
@@ -1372,13 +1373,10 @@ class TunerView:
         # Quadratic curve: fine control at low end, faster ramp at high end
         sens = self._tuner_sens_var.get() / 100.0
         vu_gain = GAIN_MIN + (sens ** 2) * GAIN_RANGE
-        best_pc = -1
-        best_mag = 0.0
-        for pc in range(12):
-            m = result.magnitudes[pc] * vu_gain
-            if m > best_mag:
-                best_mag = m
-                best_pc = pc
+        best_mag = max(result.magnitudes) * vu_gain
+        best_pc = result.note_pc        # the engine's; neighbouring wheels can tie
+        if best_pc < 0 and best_mag > 0:
+            best_pc = result.magnitudes.index(max(result.magnitudes))
 
         target_cents = 0.0
         if best_pc < 0 or best_mag < VU_SIGNAL_THRESHOLD:
@@ -1679,6 +1677,7 @@ class TunerView:
         if not success:
             self._tuner_error_state = ("audio", err)
             self._tuner_update_mic_label()   # lamp dark: no input
+            self._tuner_arm_retry()
             if self._tuner_use_gpu and hasattr(self, '_tuner_error_lbl'):
                 self._tuner_error_lbl.configure(text=_("Audio error: {err}").format(err=err))
                 self._tuner_error_lbl.place(relx=0.5, rely=0.5, anchor="center")
@@ -1688,6 +1687,7 @@ class TunerView:
             return
 
         self._tuner_error_state = None
+        self._tuner_cancel_retry()
         self._tuner_running = True
         self._tuner_pacer.reset()
         self._tuner_hold_fine_timer(True)
@@ -1744,6 +1744,7 @@ class TunerView:
     def _tuner_stop(self):
         """Stop the tuner (audio + animation)."""
         self._tuner_running = False
+        self._tuner_cancel_retry()
         self._tuner_hold_fine_timer(False)
         self._tuner_set_pilot(False)
         if self._tuner_anim_id is not None:
@@ -1875,7 +1876,7 @@ class TunerView:
 
             _t3 = _time.perf_counter()
 
-            # Perf logging
+            # Timings for the on-screen frame rate line
             if self._tuner_show_fps.get():
                 analyze_ms = (_t1 - _t0) * 1000
                 wheel_ms = (_t2 - _t1) * 1000
@@ -1888,33 +1889,6 @@ class TunerView:
                     f"vu:{vu_ms:.0f}ms "
                     f"total:{total_ms:.0f}ms"
                 )
-
-                self._tuner_perf_frame += 1
-                active_wheels = sum(1 for m in result.magnitudes if m > MAGNITUDE_THRESHOLD)
-                display_w = (self._tuner_gpu_frame.winfo_width()
-                             if self._tuner_use_gpu and hasattr(self, '_tuner_gpu_frame')
-                             else self._tuner_canvas.winfo_width() if self._tuner_canvas else 0)
-                display_h = (self._tuner_gpu_frame.winfo_height()
-                             if self._tuner_use_gpu and hasattr(self, '_tuner_gpu_frame')
-                             else self._tuner_canvas.winfo_height() if self._tuner_canvas else 0)
-                sample = {
-                    'frame': self._tuner_perf_frame,
-                    'analyze_ms': round(analyze_ms, 1),
-                    'wheel_ms': round(wheel_ms, 1),
-                    'vu_ms': round(vu_ms, 1),
-                    'total_ms': round(total_ms, 1),
-                    'active_wheels': active_wheels,
-                    'gpu': self._tuner_use_gpu,
-                    'canvas_w': display_w,
-                    'canvas_h': display_h,
-                }
-                self._tuner_perf_log.append(sample)
-
-                if len(self._tuner_perf_log) >= 300:
-                    try:
-                        self._tuner_dump_perf_log()
-                    except Exception:
-                        self._tuner_perf_log = []  # discard on error
 
         # FPS measurement — average over 1 second, display update once per second
         if self._tuner_show_fps.get():
@@ -1963,82 +1937,6 @@ class TunerView:
         except tk.TclError:
             pass  # Root window destroyed during shutdown
 
-    def _tuner_dump_perf_log(self):
-        """Write collected perf samples to a debug log file."""
-        import os
-        import tempfile
-        tools_dir = os.path.join(os.path.dirname(__file__), 'tools')
-        if os.path.isdir(tools_dir):
-            log_path = os.path.join(tools_dir, 'tuner_perf.log')
-        else:
-            log_path = os.path.join(tempfile.gettempdir(), 'tuner_perf.log')
-        samples = self._tuner_perf_log
-        self._tuner_perf_log = []
-
-        if not samples:
-            return
-
-        n = len(samples)
-        def avg(key): return sum(s.get(key, 0) for s in samples) / n
-        def mx(key): return max(s.get(key, 0) for s in samples)
-        def mn(key): return min(s.get(key, 0) for s in samples)
-
-        fps_times = self._tuner_fps_times
-        if len(fps_times) >= 2:
-            elapsed = fps_times[-1] - fps_times[0]
-            actual_fps = (len(fps_times) - 1) / elapsed if elapsed > 0 else 0
-        else:
-            actual_fps = 0
-
-        is_gpu = samples[0].get('gpu', False) if samples else False
-
-        with open(log_path, 'a') as f:
-            import time as _time
-            f.write(f"\n{'='*70}\n")
-            f.write(f"Tuner Perf Log — {_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(f"{'='*70}\n")
-            f.write(f"Renderer: {'GPU (wgpu)' if is_gpu else 'Canvas'}\n")
-            f.write(f"Frames sampled: {n}\n")
-            f.write(f"Actual FPS: {actual_fps:.1f}\n")
-            f.write(f"Target FPS: {self._tuner_fps_var.get()}\n")
-            f.write(f"Display size: {samples[-1].get('canvas_w', 0)}x{samples[-1].get('canvas_h', 0)}\n\n")
-
-            f.write(f"{'Metric':25s} {'Avg':>8s} {'Min':>8s} {'Max':>8s}\n")
-            f.write(f"{'-'*25} {'-'*8} {'-'*8} {'-'*8}\n")
-            for key, label in [
-                ('analyze_ms', 'FFT analyze'),
-                ('wheel_ms', 'Wheel rendering'),
-                ('vu_ms', 'VU meter'),
-                ('total_ms', 'Total frame'),
-                ('active_wheels', 'Active wheels (signal)'),
-            ]:
-                f.write(f"{label:25s} {avg(key):8.1f} {mn(key):8.1f} {mx(key):8.1f}\n")
-
-            # Histogram of total frame time
-            f.write("\nFrame time distribution:\n")
-            buckets = [0]*10  # 0-10, 10-20, ... 90-100+ ms
-            for s in samples:
-                b = min(9, int(s['total_ms'] / 10))
-                buckets[b] += 1
-            for i, count in enumerate(buckets):
-                lo = i * 10
-                hi = (i + 1) * 10 if i < 9 else "+"
-                bar = '#' * (count * 50 // n) if n > 0 else ''
-                f.write(f"  {lo:3d}-{hi:>3s}ms: {count:4d} ({count*100//n:2d}%) {bar}\n")
-
-            # Sample of individual frames (first 20)
-            f.write("\nFirst 20 frames:\n")
-            f.write(f"{'Frame':>6s} {'Analyze':>8s} {'Wheels':>8s} {'VU':>6s} "
-                    f"{'Total':>8s} {'Active':>7s}\n")
-            for s in samples[:20]:
-                f.write(f"{s.get('frame',0):6d} {s.get('analyze_ms',0):7.1f}ms "
-                        f"{s.get('wheel_ms',0):7.1f}ms {s.get('vu_ms',0):5.1f}ms "
-                        f"{s.get('total_ms',0):7.1f}ms {s.get('active_wheels',0):7d}\n")
-
-            f.write(f"\n{'='*70}\n\n")
-
-        print(f"[Tuner] Perf log written to {log_path} ({n} frames)")
-
     def _tuner_update_fps_display(self, text):
         """Update the FPS counter overlay."""
         if self._tuner_use_gpu:
@@ -2064,6 +1962,7 @@ class TunerView:
         """Show audio stream error with a retry option."""
         self._tuner_error_state = ("stream", error_msg)
         self._tuner_running = False
+        self._tuner_arm_retry()
         self._tuner_hold_fine_timer(False)
         self._tuner_set_pilot(False)
         self._tuner_update_mic_label()
@@ -2089,8 +1988,29 @@ class TunerView:
             c.tag_bind("error_retry", "<Button-1>",
                        lambda e: self._tuner_retry())
 
+    def _tuner_arm_retry(self):
+        """Try the microphone again in a few seconds, for as long as this tab
+        is showing an error. The drone tab has always done this; here a
+        microphone that came back stayed dead until someone clicked."""
+        self._tuner_cancel_retry()
+        self._tuner_retry_id = self.root.after(MIC_RETRY_MS, self._tuner_auto_retry)
+
+    def _tuner_cancel_retry(self):
+        if self._tuner_retry_id is not None:
+            try:
+                self.root.after_cancel(self._tuner_retry_id)
+            except tk.TclError:
+                pass
+            self._tuner_retry_id = None
+
+    def _tuner_auto_retry(self):
+        self._tuner_retry_id = None
+        if self._tuner_error_state and not self._tuner_running:
+            self._tuner_retry()
+
     def _tuner_retry(self):
         """Retry starting the tuner after a stream error."""
+        self._tuner_cancel_retry()
         if self._tuner_engine:
             self._tuner_engine.last_error = None
         if self._tuner_use_gpu and hasattr(self, '_tuner_error_lbl'):

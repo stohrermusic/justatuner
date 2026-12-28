@@ -329,6 +329,20 @@ for _ in range(te.STALE_RESTART_THRESHOLD + 1):
 test(f"restart refused: last_error begins 'Audio stream lost' ({eng.last_error!r})",
      isinstance(eng.last_error, str) and eng.last_error.startswith("Audio stream lost"))
 test("restart refused: is_running False", not eng.is_running)
+# 2026-12-28: the one retry went to the same dead device; start() has always
+# fallen back to the default.
+fake = FakeSD()
+te.sd = fake
+eng = te.TunerEngine()
+eng.start(device=7)
+push(fake.constructed[-1], np.full(1024, 0.1))
+eng.analyze()
+fake.refuse_devices = {7}                 # unplugged while running
+for _ in range(te.STALE_RESTART_THRESHOLD + 1):
+    eng.analyze()
+test(f"the microphone in use goes away: carries on with the system default (last_error {eng.last_error!r})",
+     eng.is_running and eng.last_error is None and fake.constructed[-1].device is None)
+eng.stop()
 
 
 # ============================================

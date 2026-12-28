@@ -13,7 +13,10 @@ import copy
 import json
 import logging
 import logging.handlers
+import math
 import os
+import re
+import shutil
 import sys
 
 
@@ -88,6 +91,24 @@ DEFAULT_SETTINGS = {
 }
 
 
+# What a stored number may be (inclusive); anything else is the default.
+# Types are checked against DEFAULT_SETTINGS itself. The reference pitch is
+# looked after by audio_utils.pitch_or_default.
+SETTING_RANGES = {
+    "sensitivity": (0, 100), "ring_brightness": (0, 100), "overall_brightness": (0, 100),
+    "octave_boost": (0, 100), "root_note": (0, 11), "octave": (2, 5), "drone_volume": (0.0, 1.0),
+    "scope_trails": (0, 3), "scope_thickness": (1, 4), "scope_points": (50, 1200),
+}
+# What a setting whose default is None may hold besides None.
+SETTING_TYPES = {
+    "last_sample_path": str, "progression": dict, "audio_input_device": int,
+    "audio_input_device_name": str, "audio_output_device": int, "audio_output_device_name": str,
+}
+# Set by load_settings when the file on disk was damaged: a sentence for the
+# user, shown once by JustATunerApp. None when all is well.
+load_problem = None
+
+
 def get_input_devices():
     """Return list of (device_index, device_name) for usable audio input devices.
 
@@ -124,6 +145,11 @@ def get_input_devices():
             # Windows often appends truncated driver names; dedupe on the
             # first 30 chars.
             clean_name = name.strip()
+            if clean_name.endswith("()"):
+                # "Microphone Array 1 ()": the driver-level (WDM-KS) twin of
+                # a device already listed, with no product name; it would
+                # not open beside it.
+                continue
             dedup_key = clean_name[:30].strip()
             if dedup_key in seen_names:
                 continue
@@ -357,13 +383,77 @@ def get_log_file():
     return LOG_FILE
 
 
+def keep_damaged_copy(path, why):
+    """A file of the user's that cannot be read is about to be written over:
+    copy it to <name>.damaged<ext> first. Returns that path, or None."""
+    base, ext = os.path.splitext(path)
+    kept = f"{base}.damaged{ext}"
+    try:
+        shutil.copy2(path, kept)
+    except OSError as e:
+        logging.warning("%s is damaged (%s) and could not be copied: %s", path, why, e)
+        return None
+    logging.warning("%s is damaged (%s); kept as %s", path, why, kept)
+    return kept
+
+
+def write_json(path, data):
+    """Write a JSON file so that a crash or a full disk half way leaves the
+    old one whole: into a temporary file beside it, then renamed over it.
+    Raises OSError, or TypeError / ValueError for data JSON cannot hold."""
+    text = json.dumps(data, indent=2)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _usable(key, value, default):
+    """The stored value if the app can use it, else the default. A value of
+    the wrong kind used to reach the widgets: a root note of null or a
+    transposition of [1] stopped the app from starting."""
+    ok = True
+    if default is None:
+        ok = value is None or (isinstance(value, SETTING_TYPES.get(key, object)) and not isinstance(value, bool))
+    elif isinstance(default, bool):
+        ok = isinstance(value, bool) or value in (0, 1)
+        value = bool(value) if ok else value
+    elif key == "reference_pitch":
+        pass
+    elif isinstance(default, (int, float)):
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        if ok and key in SETTING_RANGES:
+            lo, hi = SETTING_RANGES[key]
+            ok = lo <= value <= hi
+        value = type(default)(value) if ok else value
+    elif isinstance(default, str):
+        ok = isinstance(value, str)
+        if ok and default.startswith("#"):
+            ok = re.fullmatch(r"#[0-9A-Fa-f]{6}", value) is not None
+    if ok:
+        return value
+    logging.warning("Setting %r holds %.60r, which can't be used; using the default (%r)", key, value, default)
+    return copy.deepcopy(default)
+
+
 def load_settings():
     """Load settings, filling in any missing keys from DEFAULT_SETTINGS.
 
-    Defends against corrupted/null values: top-level keys whose stored
-    value is None are replaced with the default; nested dicts that
-    decoded to something else (e.g. an int) get reset to their default.
+    Never raises. A damaged file is copied aside and load_problem says so
+    (it used to be written over at the next close without a word); a value
+    that can't be used is replaced by its default, with a line in the log.
     """
+    global load_problem
+    load_problem = None
     defaults = copy.deepcopy(DEFAULT_SETTINGS)
     if not os.path.exists(SETTINGS_FILE):
         return defaults
@@ -371,12 +461,20 @@ def load_settings():
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
             user = json.load(f)
         if not isinstance(user, dict):
-            return defaults
-    except (OSError, ValueError):
+            raise ValueError("not a settings file")
+    except OSError as e:
+        logging.warning("Could not open %s: %s", SETTINGS_FILE, e)
+        load_problem = f"The settings file could not be opened, so the app started with its defaults.\n\n{e}"
+        return defaults
+    except (ValueError, RecursionError) as e:
         # ValueError covers json.JSONDecodeError AND UnicodeDecodeError: a
         # file with bytes that are not UTF-8 raised inside fp.read(), before
         # the parser, and nothing caught it, so a damaged settings file
         # stopped the app launching (found by tools/test_config.py, 2026-10-06).
+        kept = keep_damaged_copy(SETTINGS_FILE, e)
+        load_problem = "The settings file was damaged, so the app started with its defaults."
+        if kept:
+            load_problem += f"\n\nThe damaged file was kept as:\n{kept}"
         return defaults
 
     merged = defaults
@@ -391,19 +489,18 @@ def load_settings():
             sub = dict(default_val)
             for sk, sv in user[key].items():
                 if sk in sub:
-                    sub[sk] = sv
+                    sub[sk] = _usable(sk, sv, sub[sk])
             merged[key] = sub
         else:
-            merged[key] = user[key]
+            merged[key] = _usable(key, user[key], default_val)
     return merged
 
 
 def save_settings(settings):
     """Persist settings to disk. Returns True on success."""
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(settings, f, indent=2)
+        write_json(SETTINGS_FILE, settings)
         return True
-    except OSError as e:
+    except (OSError, TypeError, ValueError) as e:
         logging.warning("Could not save settings: %s", e)
         return False
